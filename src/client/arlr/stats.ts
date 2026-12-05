@@ -14,6 +14,7 @@ const COL = ['#2a78d6', '#eb6834', '#1baf7a']; // categorical slots 1-3 (validat
 type Range = 7 | 30 | 0;
 type Sort = { key: string; desc: boolean };
 const ui = {
+  erase: { name: '', armed: false, msg: '' },
   range: 30 as Range,
   daySort: { key: 'date', desc: true } as Sort,
   playerSort: { key: 'lastFinished', desc: true } as Sort,
@@ -222,11 +223,29 @@ export function statsScreen(st: ModStats | null, err: string, today: string, bug
     <div id="stplayers">${playerTable(rows)}</div>
     <div class="muted small">Logged-in players only. Copy CSV copies the filtered rows, all of them. Tutorial overall: ${tut.start ?? 0} started, ${tut.done ?? 0} finished, ${tut.skip ?? 0} skipped.</div></section>`;
   const note = `<section class="rcard stnote"><div class="muted small">What apps can see: Reddit gives a Devvit app the username of logged-in players and nothing about where anyone is. For views by country, open the post's insights in the Reddit iOS app. Updated ${new Date(st.generatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}.</div></section>`;
-  return `<div class="results stats">${top}${tiles}${bugSection(bugs)}${charts}${dayTable}${players}${note}</div>`;
+  const erase = `<section class="rcard"><h3>Erase a player's data</h3>
+    <div class="stfilters"><input type="text" id="erasename" placeholder="Reddit username" value="${esc(ui.erase.name)}" autocomplete="off">
+    <button type="button" id="erasego" class="${ui.erase.armed ? 'danger' : ''}">${ui.erase.armed ? `Really erase u/${esc(ui.erase.name)}?` : 'Erase…'}</button>${ui.erase.armed ? '<button type="button" id="eraseno">Cancel</button>' : ''}</div>
+    ${ui.erase.msg ? `<div class="small">${esc(ui.erase.msg)}</div>` : ''}
+    <div class="muted small">For a player who asks by modmail, or whose Reddit account was deleted (Reddit does not tell the app). The same erasure as the player's own "Delete my data": every result, board place, honour, rival link and bug report. It cannot be undone.</div></section>`;
+  return `<div class="results stats">${top}${tiles}${bugSection(bugs)}${charts}${dayTable}${players}${erase}${note}</div>`;
 }
 
 /** Wire the screen. `copy` puts text on the clipboard (true on success); `onBack`/`onReload` leave or refetch. */
-export function wireStats(root: HTMLElement, st: ModStats | null, today: string, h: { onBack: () => void; onReload: () => void; rerender: () => void; copy: (t: string) => Promise<boolean>; bugs?: BugReport[] | null; setBug?: (id: string, status: BugStatus) => Promise<void> }) {
+export function wireStats(root: HTMLElement, st: ModStats | null, today: string, h: { onBack: () => void; onReload: () => void; rerender: () => void; copy: (t: string) => Promise<boolean>; bugs?: BugReport[] | null; setBug?: (id: string, status: BugStatus) => Promise<void>; erase?: (username: string) => Promise<{ days: number; bugs: number }> }) {
+  const nameBox = root.querySelector<HTMLInputElement>('#erasename');
+  nameBox?.addEventListener('input', () => { ui.erase.name = nameBox.value.trim().replace(/^u\//i, ''); ui.erase.armed = false; });
+  root.querySelector('#eraseno')?.addEventListener('click', () => { ui.erase.armed = false; h.rerender(); });
+  root.querySelector('#erasego')?.addEventListener('click', async () => {
+    if (!h.erase || !/^[A-Za-z0-9_-]{3,20}$/.test(ui.erase.name)) { ui.erase.msg = 'Type a valid Reddit username first.'; h.rerender(); return; }
+    if (!ui.erase.armed) { ui.erase.armed = true; ui.erase.msg = ''; h.rerender(); return; }
+    try {
+      const r = await h.erase(ui.erase.name);
+      ui.erase.msg = `Erased u/${ui.erase.name}: ${r.days} campaigns, ${r.bugs} bug reports.`;
+      ui.erase.name = '';
+    } catch (e) { ui.erase.msg = `Could not erase: ${(e as Error).message}`; }
+    ui.erase.armed = false; h.rerender();
+  });
   root.querySelectorAll<HTMLButtonElement>('[data-bugstatus]').forEach((b) => (b.onclick = async () => {
     const [id, status] = b.dataset.bugstatus!.split(':') as [string, BugStatus];
     b.disabled = true; await h.setBug?.(id, status); h.rerender();

@@ -1,6 +1,6 @@
 // All Roads Lead to Rome: game view (expanded post). Vanilla DOM + SVG rendered into a root element.
 import {
-  apply, budgetAsOf, checkAction, gambitOffers, townGlory, suppliedTowns, liveEvents, shores, decreeRule, decreeSpec, decreeStatus, eventsAsOf, isThreat, roadToll, townValue, replay, roadCost, forecastPreview, garrisonCost, initialState, isOver, protectedTowns, recruitCost,
+  apply, budgetAsOf, checkAction, gambitOffers, townGlory, suppliedTowns, liveEvents, shores, decreeRule, decreeStatus, eventsAsOf, isThreat, roadToll, townValue, replay, roadCost, forecastPreview, garrisonCost, initialState, isOver, protectedTowns, recruitCost,
   cloneState, heldAt, roadDistance, roadsCutBy, Rng, score, scoreCurve, supplied, townIncome, visibleEvents, yieldPerTurn,
 } from '../../shared/engine';
 import type { Action, Faction, GameEvent, Scenario, State, TownId } from '../../shared/engine';
@@ -29,6 +29,8 @@ import { musicOn, setMusic, startMusicOnGesture } from './music';
 import { versionLabel } from './version';
 import { addDays, ballotFor, dailyScenario, prettyDate } from '../../shared/daily';
 import { ACHIEVEMENTS, ACH_BY_ID, HIDDEN_HOW } from '../../shared/achievements';
+import { LEGAL_UPDATED, PRIVACY_SUMMARY, PRIVACY_URL, TERMS_URL } from '../../shared/legal';
+import { decreeMarks, decreeMoment } from './decree-marks';
 import { SKIRMISHES, SKIRMISH_AS_OF, skirmish } from '../../shared/skirmish';
 import type { Skirmish } from '../../shared/skirmish';
 import type { AchId, Tier } from '../../shared/achievements';
@@ -55,8 +57,13 @@ let root: HTMLElement;
 const $ = (id: string) => root.querySelector<HTMLElement>(`#${id}`)!;
 
 let sc: Scenario, s: State, undoStack: State[] = [], msg = '', par: number | null = null, sel: TownId | null = null;
-let lensOverride: 'map' | 'military' | null = null; // manual choice, cleared at end of turn
-let lens: 'map' | 'military' = 'map';
+type Lens = 'map' | 'military' | 'decree';
+let lensOverride: Lens | null = null; // manual choice, cleared at end of turn
+let lens: Lens = 'map';
+/** The player acted on the decree this turn (read it, or a move changed what it counts): the decree lens comes up. */
+let decreeTouch = false;
+let stripTurn = 0;
+let lastLens: Lens = 'map';
 let showRules = false;
 // ---- guided first campaign (tutorial.ts): the real game is set aside while it runs
 type Saved = { sc: Scenario; s: State; log: Action[]; undoStack: State[]; practice: boolean; par: number | null };
@@ -94,14 +101,28 @@ let moving: number | null = null; // legion index in movement mode
 let sound = soundOn();
 let music = musicOn();
 
-function autoLens(): 'map' | 'military' {
+/**
+ * The lens the board takes by itself. Combat first (a visible threat, a legion picked), then the decree when the player
+ * has just acted on it or it is at stake this turn (decree-marks.ts, decreeMoment), else the plain map.
+ */
+function autoLens(): Lens {
   const revolt = visibleEvents(sc, s.turn, s).some(isThreat);
   const legionSelected = sel !== null && sel !== sc.castra && s.legions.includes(sel);
-  return revolt || legionSelected ? 'military' : 'map';
+  // tutorial: the board keeps the plain view until the lesson that names the threat, then switches as it is explained
+  if (tut && tut.step < TUT_STEPS.findIndex((x) => x.id === 'forecast')) return 'map';
+  if (revolt || legionSelected) return 'military';
+  return decreeTouch || decreeAtStake() ? 'decree' : 'map';
+}
+/** Why the decree matters this turn, if it does (shown as the Decree button's tooltip; never as a message). */
+function decreeAtStake(): string | null {
+  if (!marksOn() || isOver(sc, s)) return null;
+  try { return decreeMoment(sc, s); } catch (e) { marksFailed(e); return null; }
 }
 
 /** Server-side view of the day (from the tRPC `day.*` procedures). */
 export type DayView = {
+  /** Server switches the moderators can flip without a deploy. */
+  flags?: { decreeMarks: boolean };
   par: number | null;
   username: string | null;
   me: { total: number; actions: Action[]; glory?: number; decreeMet?: boolean; lost?: number; curve?: number[] } | null;
@@ -153,12 +174,17 @@ export type Social = {
   /** Record a finished practice run (unranked). */
   practice?(actions: Action[]): Promise<DayView>;
   /** Record a finished skirmish; returns the player's skirmish records. */
-  skirmish?(id: number, actions: Action[]): Promise<SkView>;
+  /** `challenged`: this map came from a friend's challenge link, playable before today's campaign. */
+  skirmish?(id: number, actions: Action[], challenged?: boolean): Promise<SkView>;
   /** Devvit Journeys: one journey per campaign, progress per turn, key interactions. Best effort. */
   journey?(e: JourneyEvent): void;
   /** Last Journeys receipt status (moderator diagnostics). */
   journeyStatus?(): string;
   openPost(postId: string): void;
+  /** Open a Reddit page (the privacy policy and terms, subreddit wiki). */
+  openUrl?(url: string): void;
+  /** "Delete my data": erases everything the game keeps about the player; returns the fresh day view. */
+  deleteData?(): Promise<{ days: number; bugs: number; day: DayView }>;
   tutorial?(event: 'start' | 'done' | 'skip', step: string): Promise<void>;
   /** Moderator stats: the game was opened, a campaign started or finished (fire and forget). */
   activity?(kind: 'open' | 'start' | 'finish', mode: ActMode): void;
@@ -168,6 +194,10 @@ export type Social = {
   bug?(text: string, ctx: BugContext): Promise<{ id: string }>;
   bugs?(): Promise<BugReport[]>;
   bugStatus?(id: string, status: BugStatus): Promise<BugReport | null>;
+  /** Moderators: flip a server switch for everyone (e.g. the decree marks). Returns the switches. */
+  setFlag?(name: 'decreeMarks', on: boolean): Promise<{ decreeMarks: boolean }>;
+  /** Moderators: erase a named player's data (modmail requests, deleted accounts). */
+  eraseUser?(username: string): Promise<{ days: number; bugs: number }>;
 };
 export type { ActMode, ModStats };
 export type HistoryDay = {
@@ -182,7 +212,8 @@ export type JourneyEvent =
   | { kind: 'progress'; progress: number; action: string; details?: string }
   | { kind: 'interaction'; action: string; details?: string }
   | { kind: 'end'; complete: boolean; win: boolean; score: number };
-export type Challenge = { from: string; score: number; sk?: number };
+export type { Challenge } from '../challenge';
+import type { Challenge } from '../challenge';
 
 let social: Social | undefined;
 let day: DayView | null = null;
@@ -255,6 +286,8 @@ let confirmReset: 'me' | 'day' | null = null;
 const mentionSel = new Set<string>();
 let rivalInput = '';
 let challengedBy: Challenge | null = null;
+/** A Skirmish challenge waiting for the Demo's guided campaign to end. */
+let pendingSk: number | undefined;
 
 /** Mount the game into `el`. Returns a cleanup function. */
 // Landscape screens show the same board rotated a quarter turn (castra on the left). Only the
@@ -273,12 +306,33 @@ const isTouch = () => (typeof window.matchMedia === 'function' ? window.matchMed
 function setSideways(on: boolean) {
   sideways = on;
   try { localStorage.setItem('arlr.sideways', on ? '1' : '0'); } catch { /* ignore */ }
-  rotated = null;
+  rotated = null; orientAt = null;
   render();
 }
 // Board orientation is chosen from the map area's shape: whichever draws the province larger.
 let rotated: Scenario | null = null;
 let boardRotated = false;
+// ---- Decree marks (decree-marks.ts) behind a lever: the moderators' switch (day.flags), and a crash guard that turns
+// them off for the session if they ever throw, so the map always draws. Not in the tutorial (it has its own guidance).
+let marksBroken = false;
+const marksOn = () => !marksBroken && !tut && (day?.flags?.decreeMarks ?? true);
+function marksFailed(e: unknown) {
+  marksBroken = true;
+  setTimeout(() => { throw new Error(`decree marks off for this session: ${(e as Error)?.message ?? e}`); }, 0); // reaches the error report, never this render
+}
+/** The decree chip's text: what the decree counts now (the marks' summary), or the engine's progress line. */
+/** The decree line's summary: the marks' own count in the decree lens, the engine's progress line otherwise. */
+function decreeChip(): string { return lens === 'decree' ? decreeChipFor(s) : decreeStatus(sc, s).progress; }
+function decreeChipFor(st: State): string {
+  const plain = decreeStatus(sc, st).progress;
+  if (!marksOn()) return plain;
+  try {
+    const v = viewScenario(), B = getBoard(), m = decreeMarks(sc, st, { town: B.town, tile: B.tile, w: v.width * K, h: v.height * K }, 1.6);
+    return m.svg ? m.chip : plain; // a decree with nothing to draw (Austerity) never pulls the lens up on every coin spent
+  } catch (e) { marksFailed(e); return plain; }
+}
+/** Window size when the board's orientation was last chosen (mouse screens): until the window itself changes, it stays. */
+let orientAt: string | null = null;
 let mapArea = { w: 0, h: 0 };
 
 function rotatedScenario(): Scenario {
@@ -331,8 +385,14 @@ function chooseOrientation(): boolean {
   // board mid-game). Upright in portrait; turned only when the player holds the device sideways or
   // taps the landscape button.
   if (isTouch()) return sideways || window.innerWidth > window.innerHeight * 1.15;
+  // Mouse screens: choose from the map's room, but only when the window itself changes size (or a new
+  // campaign starts). A panel opening, a garrison's line in the town panel or a message must never
+  // turn the board mid-turn (bug mx1sj5joop: a garrison on turn 7 flipped a 724x596 post).
   const { w, h } = mapArea;
   if (!w || !h) return boardRotated;
+  const win = `${window.innerWidth}x${window.innerHeight}`;
+  if (orientAt === win) return boardRotated;
+  orientAt = win;
   const a = frame(sc), b = frame(rotatedScenario());
   const scaleUpright = Math.min(w / a.w, h / a.h), scaleRot = Math.min(w / b.w, h / b.h);
   // hysteresis: only switch when clearly better, so small resizes don't flip the board
@@ -360,15 +420,22 @@ export function mountGame(el: HTMLElement, opts: GameOptions): () => void {
   Object.assign(bugState, { open: false, sending: false, sent: false, error: '' });
   wireBugSheet(root, { render: () => render(), context: bugContext, ...(opts.social?.bug ? { send: opts.social.bug } : {}) });
   sc = opts.scenario; par = opts.par; dateLabel = opts.date; demo = !!opts.day?.demo;
-  s = initialState(sc); undoStack = []; msg = ''; sel = null; moving = null; lensOverride = null; rotated = null;
+  s = initialState(sc); undoStack = []; msg = ''; sel = null; moving = null; lensOverride = null; decreeTouch = false; rotated = null; orientAt = null;
   social = opts.social; day = opts.day ?? null; log = []; declined = new Set(); socialMsg = ''; busy = false; shared = false; joined = false;
   seenAch = null; sk = null; view = 'map'; resumed = false; practice = false; practiceNote = null; official = null; confirmReset = null; mentionSel.clear(); rivalInput = '';
   challengedBy = opts.challengedBy ?? null;
   history = null; historyState = 'idle'; statsOpen = false; statsData = null;
   decreeModal = false;
+  try { // "Delete my data" reloads the game: confirm it once
+    const del = localStorage.getItem('arlr.deleted');
+    if (del) {
+      localStorage.removeItem('arlr.deleted');
+      const [d, b] = del.split('|').map(Number);
+      say(`Your data is deleted: ${d} campaign${d === 1 ? '' : 's'}${b ? ` and ${b} bug report${b === 1 ? '' : 's'}` : ''} erased.`, 8000);
+    }
+  } catch { /* storage blocked */ }
   if (!opts.social) say('You are playing offline: this game will not be saved or ranked. <button id="reload" class="link">Try to reconnect</button>', 12000);
-  else if (challengedBy?.sk) say(`⚔️ u/${esc(challengedBy.from)} challenges you on Skirmish #${challengedBy.sk}: beat ${challengedBy.score}!${opts.day?.me ? '' : " Finish today's campaign to unlock it."}`, 9000);
-  else if (challengedBy && !opts.day?.me) say(`⚔️ u/${esc(challengedBy.from)} challenges you: beat ${challengedBy.score}!`, 9000);
+  else if (challengedBy && !challengedBy.sk && !opts.day?.me) say(`⚔️ u/${esc(challengedBy.from)} challenges you: beat ${challengedBy.score}!`, 9000);
   if (!day?.me && day?.late && day.policy === 'practice') {
     practice = true;
     say(`This is the campaign of ${prettyDate(dateLabel)}. Past campaigns are practice only here: nothing is scored.`, 8000);
@@ -403,6 +470,10 @@ export function mountGame(el: HTMLElement, opts: GameOptions): () => void {
   let intent: string | null = null;
   try { intent = localStorage.getItem('arlr.intent'); localStorage.removeItem('arlr.intent'); } catch { /* ignore */ }
   const goSkirmish = intent?.startsWith('skirmish:') && Date.now() - Number(intent.slice(9)) < 120e3 && !!day?.me && SKIRMISHES.length > 0;
+  // a friend's Skirmish challenge link opens that map at once, even before today's campaign (after the Demo's tutorial)
+  const chSk = challengedBy?.sk !== undefined && SKIRMISHES.some((e) => e.id === challengedBy!.sk) ? challengedBy.sk : undefined;
+  pendingSk = forceTut ? chSk : undefined;
+  if (chSk !== undefined && !forceTut) { tutPrompt = false; decreeModal = decreeIntro = false; }
   wideMq = typeof window.matchMedia === 'function' ? window.matchMedia(WIDE_QUERY) : null;
   const onResize = () => render();
   wideMq?.addEventListener('change', onResize);
@@ -417,6 +488,7 @@ export function mountGame(el: HTMLElement, opts: GameOptions): () => void {
   render();
   social?.activity?.('open', demo ? 'demo' : 'daily'); // moderator stats: the game was opened (counted by the server, never awaited)
   if (forceTut) { startTutorial(); say('Welcome to the Demo: a two-minute guided campaign first. Skip it any time.', 6000); render(); }
+  else if (chSk !== undefined) startSkirmish(chSk);
   else if (goSkirmish && skUnlocked()) startSkirmish(challengedBy?.sk);
   else if (view === 'map' && !decreeModal && !tutPrompt) setTimeout(pinchHint, 900); // e.g. a resumed campaign
   return () => { unwatchSkin(); unwatchRes(); unwatchFit(); ro?.disconnect(); wideMq?.removeEventListener('change', onResize); document.removeEventListener('keydown', onKey); root.innerHTML = ''; };
@@ -441,7 +513,7 @@ const niceDate = () => (demo ? 'Demo' : /^\d{4}-\d{2}-\d{2}$/.test(dateLabel) ? 
 
 /** A tap the tutorial step doesn't expect: say what it does expect, by name. */
 function tutWrongTap(step: (typeof TUT_STEPS)[number]): string {
-  const tg = typeof step.target === 'function' ? step.target({ s, moving }) : step.target;
+  const tg = typeof step.target === 'function' ? step.target({ s, moving, sel }) : step.target;
   const name = (t: number) => sc.towns[t]!.name;
   if (tg?.road !== undefined) { const r = sc.roads[tg.road]!; return `Not that one: tap the glowing road from ${name(r.a)} to ${name(r.b)}.`; }
   if (tg?.town !== undefined) return `Not that one: tap ${name(tg.town)}, circled in gold.`;
@@ -486,6 +558,7 @@ function onKey(e: KeyboardEvent) {
   if (k === 'e' && !isOver(sc, s)) act({ type: 'end' });
   else if (k === 'u') undo();
   else if (k === 'm') { lensOverride = lens === 'map' ? 'military' : 'map'; render(); }
+  else if (k === 'd' && marksOn()) { lensOverride = lens === 'decree' ? 'map' : 'decree'; render(); }
 }
 
 /** Touch screens, first board of all: show once that the map can be pinched to zoom. */
@@ -533,6 +606,8 @@ function act(a: Action) {
   if (err) { say(`⚠ ${withFix(err)}`, 4000); play('error'); buzz([10, 40, 10]); render(); return; }
   buzz(a.type === 'road' ? 12 : a.type === 'end' ? [18, 60, 18] : 20);
   const before = s;
+  // roads never bring the decree lens up (on Via, Census, Mare… nearly every road would): only deliberate moves do
+  const chipBefore = a.type !== 'end' && a.type !== 'road' && marksOn() ? decreeChipFor(s) : null;
   if (a.type === 'end') undoStack = []; else undoStack.push(s);
   if (!log.length) { social?.journey?.({ kind: 'start', mode: modeName() }); social?.activity?.('start', actMode()); }
   s = apply(sc, s, a);
@@ -542,8 +617,11 @@ function act(a: Action) {
   if (isOver(sc, s)) { const b = score(sc, s); social?.journey?.({ kind: 'end', complete: true, win: par !== null && b.total >= par, score: b.total }); social?.activity?.('finish', actMode()); }
   if (isOver(sc, s)) void finish();
   if (a.type !== 'end') play(a.type === 'camp' ? 'march' : a.type === 'accept' ? 'garrison' : a.type);
+  // a move that changes what the decree counts (a garrison under Peace, a recruit under Marius, a legion past the
+  // Triumph line…) brings the decree lens up, unless the player picked a lens by hand this turn
+  if (chipBefore !== null && !isOver(sc, s) && decreeChipFor(s) !== chipBefore) decreeTouch = true;
   if (a.type === 'end') {
-    sel = null; lensOverride = null; moving = null; tipNow = false;
+    sel = null; lensOverride = null; decreeTouch = false; moving = null; tipNow = false;
     const rec = s.history[s.history.length - 1]!;
     play(rec.burned.length ? 'burn' : rec.cut.length ? 'revolt' : 'turn');
     if (isOver(sc, s) && par !== null && score(sc, s).total >= par) setTimeout(() => play('win'), 700);
@@ -690,10 +768,12 @@ function pruneRuns() {
 }
 
 // ---- tutorial
-function tutView() { return { s, moving }; }
+function tutView() { return { s, moving, sel, read: tutDecreeRead }; }
 /** Id of the current tutorial step (or ''). The decree button appears from the decree lesson on. */
 const tutStepId = () => (tut ? TUT_STEPS[Math.min(tut.step, TUT_STEPS.length - 1)]!.id : '');
 let tutDecreeSeen = false;
+/** The decree lesson: the player opened the decree themselves. */
+let tutDecreeRead = false;
 function tutTarget(): TutTarget | null {
   if (!tut) return null;
   const t = TUT_STEPS[tut.step]!.target;
@@ -707,9 +787,9 @@ function tutCheck() {
 }
 function startTutorial() {
   const saved: Saved = { sc, s, log, undoStack, practice, par };
-  tutDecreeSeen = false;
+  tutDecreeSeen = false; tutDecreeRead = false;
   sc = TUTORIAL; par = null; s = initialState(sc); log = []; declined = new Set(); undoStack = []; practice = true;
-  sel = null; moving = null; lensOverride = null; rotated = null; view = 'map';
+  sel = null; moving = null; lensOverride = null; decreeTouch = false; rotated = null; orientAt = null; view = 'map';
   tutPrompt = false; decreeModal = false; showRules = false; turnCard = null; confirmEnd = false; msg = '';
   tut = { step: 0, saved };
   void social?.tutorial?.('start', TUT_STEPS[0]!.id).catch(() => undefined);
@@ -720,11 +800,12 @@ function endTutorial(how: 'done' | 'skip') {
   if (tut) ({ sc, s, log, undoStack, practice, par } = tut.saved);
   if (how === 'done' && social) grantLocal('tirocinium');
   track(`tutorial_${how}`, step);
-  tut = null; tutPrompt = false; sel = null; moving = null; lensOverride = null; rotated = null; turnCard = null; msg = '';
+  tut = null; tutPrompt = false; sel = null; moving = null; lensOverride = null; decreeTouch = false; rotated = null; orientAt = null; turnCard = null; msg = '';
   try { localStorage.setItem(TUT_KEY, how); } catch { /* storage unavailable */ }
   void social?.tutorial?.(how, step).catch(() => undefined);
   if (day) day.tutorialDone = true;
   if (!day?.me && !decreeSeen(storeKey())) decreeModal = decreeIntro = true; // first visit: the decree comes next
+  if (pendingSk !== undefined) { const id = pendingSk; pendingSk = undefined; decreeModal = decreeIntro = false; startSkirmish(id); return; }
   render();
 }
 
@@ -808,17 +889,23 @@ function startSkirmish(id?: number) {
   sk = { ...next, saved }; skNote = null; track('skirmish_start', `#${next.entry.id}`);
   sc = next.scenario; par = next.entry.par; s = initialState(sc); log = []; declined = new Set(); undoStack = []; practice = true;
   setBoardTheme(next.entry.theme ?? prefTheme());
-  sel = null; moving = null; lensOverride = null; rotated = null; turnCard = null; confirmEnd = false; view = 'map';
+  sel = null; moving = null; lensOverride = null; decreeTouch = false; rotated = null; orientAt = null; turnCard = null; confirmEnd = false; view = 'map';
   const back = restore(runKey());
   if (back && !isOver(sc, back.s)) { s = back.s; log = back.log; say(`Skirmish #${next.entry.id} resumes at turn ${s.turn}.`, 5000); render(); setTimeout(pinchHint, 900); return; }
   forget();
   decreeModal = decreeIntro = true; // read the decree first: every skirmish has its own
-  say(`Skirmish #${next.entry.id}: Caesar scored ${next.entry.par}. Unranked.`, 5000); render();
+  const ch = challengedBy?.sk === next.entry.id ? challengedBy : null;
+  say(ch ? `⚔️ u/${esc(ch.from)} challenges you on Skirmish #${next.entry.id}: beat ${ch.score} (Caesar: ${next.entry.par}). Unranked.` : `Skirmish #${next.entry.id}: Caesar scored ${next.entry.par}. Unranked.`, ch ? 9000 : 5000); render();
 }
 function leaveSkirmish() {
   if (!sk) return;
   ({ sc, s, log, undoStack, practice, par } = sk.saved);
-  sk = null; skNote = null; sel = null; moving = null; rotated = null; turnCard = null; view = 'results'; setBoardTheme(prefTheme()); render();
+  sk = null; skNote = null; sel = null; moving = null; rotated = null; orientAt = null; turnCard = null; setBoardTheme(prefTheme());
+  // a challenge can open a skirmish before today's campaign: back to the map then, decree first
+  const done = !!day?.me || isOver(sc, official ?? s);
+  view = done ? 'results' : 'map';
+  if (!done && !decreeSeen(storeKey())) decreeModal = decreeIntro = true;
+  render();
 }
 async function finishSkirmish() {
   if (!sk) return;
@@ -827,7 +914,7 @@ async function finishSkirmish() {
   if (!social?.skirmish || !day?.username) { forget(); return; }
   busy = true; render();
   try {
-    const v = await social.skirmish(sk.entry.id, log.slice());
+    const v = await social.skirmish(sk.entry.id, log.slice(), challengedBy?.sk === sk.entry.id);
     if (day) { day.skirmish = { unlocked: v.unlocked, records: v.records }; if (v.achievements) day.achievements = v.achievements; } // skirmish honours toast on the next render
     socialMsg = ''; forget();
   }
@@ -842,7 +929,7 @@ function renderSkirmish() {
   const ch = challengedBy?.sk === e.id ? `<div class="pracline">u/${esc(challengedBy.from)} scored <b>${challengedBy.score}</b>: ${b.total > challengedBy.score ? 'you win the duel!' : b.total === challengedBy.score ? 'a draw.' : 'try again.'}</div>` : '';
   $('app').innerHTML = `
   <div class="results">
-    <div class="rtop"><b>All Roads Lead to Rome</b> <span class="muted">· Skirmish #${e.id}</span>
+    <div class="rtop"><b>All Roads Lead to Rome</b> <span class="muted"><i class="rsep">· </i>Skirmish #${e.id}</span>
       <span class="icons"><button id="rules" title="How to play">?</button></span></div>
     <section class="hero prac">
       <div class="htag">Skirmish · unranked</div>
@@ -876,6 +963,7 @@ function renderSkirmish() {
   $('rules').onclick = () => { showRules = !showRules; render(); };
   root.querySelector('#rulesx')?.addEventListener('click', () => { showRules = false; render(); });
   root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((x) => (x.onclick = () => { rulesTab = x.dataset.tab as typeof rulesTab; render(); }));
+  wirePrivacy();
   $('skretry').onclick = () => startSkirmish(e.id);
   $('sknew').onclick = () => startSkirmish();
   $('skback').onclick = () => leaveSkirmish();
@@ -1038,6 +1126,11 @@ function legionReach(sup: boolean[]): Array<Set<number>> {
 /** The board skin outside Aegyptus skirmishes: Gaul (a preview of Egypt with localStorage arlr.theme = 'egypt'). */
 const prefTheme = (): 'gaul' | 'egypt' => { try { return localStorage.getItem('arlr.theme') === 'egypt' ? 'egypt' : 'gaul'; } catch { return 'gaul'; } };
 let boardCache: { key: string; board: Board; node: SVGSVGElement | null } | null = null;
+/** The decree marks for this redraw ('' when the lever is off, or if they fail). */
+function marksSvg(v: Scenario, B: Board, u: number): string {
+  if (!marksOn() || view !== 'map' || lens !== 'decree') return '';
+  try { return `<g class="decree-marks" aria-hidden="true">${decreeMarks(sc, s, { town: B.town, tile: B.tile, w: v.width * K, h: v.height * K }, u).svg}</g>`; } catch (e) { marksFailed(e); return ''; }
+}
 function getBoard(): Board {
   const key = `${sc.seed}|${boardRotated}|${boardTheme()}`;
   if (boardCache?.key !== key) boardCache = { key, board: buildBoard(sc, boardRotated), node: null };
@@ -1271,7 +1364,7 @@ function svg(): string {
     }
     if (fx.length > fx0) fx.splice(fx0, fx.length - fx0, `<g data-ev="${evKey(e)}">${fx.slice(fx0).join('')}</g>`);
   }
-  if (mil) out.push('<rect x="-5000" y="-5000" width="10000" height="10000" class="lensdim"/>');
+  if (mil || (lens === 'decree' && marksOn())) out.push('<rect x="-5000" y="-5000" width="10000" height="10000" class="lensdim"/>');
   if (hlTribe !== null) {
     // the highlighted tribe's lands glow; every other town tile dims
     for (const t of sc.towns) {
@@ -1458,9 +1551,9 @@ function svg(): string {
   }
   out.push(stones.join(''), towns.join(''), `<g class="labels">${labels.join('')}</g>`);
   const vb = vbStr(camBox(frame(v)));
-  return `<svg viewBox="${vb}" preserveAspectRatio="xMidYMid meet" id="map" class="${mil ? 'mil' : ''} ${moveSet ? 'moving' : ''}${confirmEnd ? ' confirming' : ''}" style="--u:${u.toFixed(3)}">` +
+  return `<svg viewBox="${vb}" preserveAspectRatio="xMidYMid meet" id="map" class="${mil ? 'mil' : lens === 'decree' ? 'declens' : ''}${lens === 'decree' && marksOn() && sc.decree.kind === 'panem' ? ' panem' : ''} ${moveSet ? 'moving' : ''}${confirmEnd ? ' confirming' : ''}" style="--u:${u.toFixed(3)}">` +
     `<defs>${defs.join('')}${boardTheme() === 'egypt' ? '<pattern id="rainHatch" width="14" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(-8)"><line x1="0" y1="3" x2="9" y2="3" stroke="#a8762e" stroke-width="1.6" opacity=".7" stroke-linecap="round"/><line x1="6" y1="8" x2="12" y2="8" stroke="#f3dca0" stroke-width="1.2" opacity=".9" stroke-linecap="round"/></pattern><pattern id="snowHatch" width="16" height="12" patternUnits="userSpaceOnUse"><path d="M1,4 q4,-3 8,0 t8,0" stroke="#fff3d6" stroke-width="1.3" fill="none" opacity=".85"/></pattern>' : '<pattern id="rainHatch" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(25)"><line x1="0" y1="0" x2="0" y2="7" stroke="#2f6f9f" stroke-width="1.6" opacity=".75"/><line x1="6" y1="5" x2="6" y2="10" stroke="#bfe0f5" stroke-width="1.2" opacity=".9"/></pattern><pattern id="snowHatch" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="3" cy="4" r="1.6" fill="#fff" opacity=".85"/><circle cx="10" cy="10" r="1.2" fill="#fff" opacity=".8"/><circle cx="11" cy="2" r=".9" fill="#fff" opacity=".7"/></pattern>'}<pattern id="dryHatch" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(-20)"><path d="M0,8 l4,-2 3,3 4,-2" stroke="#7a5a2a" stroke-width="1.2" fill="none" opacity=".55"/></pattern></defs>` +
-    `<g transform="scale(${1 / K})">${out.join('')}</g></svg>`;
+    `<g transform="scale(${1 / K})">${out.join('')}${marksSvg(v, B, u)}</g></svg>`;
 }
 
 /** Roads one cut event would destroy if it struck the network as it stands now. */
@@ -1525,7 +1618,9 @@ function forecast(): string {
     horizon < T ? `<div class="cell fog" title="Not yet foreseen: the forecast sees ${sc.rules.eventLookahead} turns ahead">${span(horizon + 1, T)}</div>` : '',
   ].join('');
   const offerRows = ev.filter((e) => e.effect.type === 'gambit').map((e) => gambitLine(e, e.turn === s.turn ? 'at the end of this turn' : 'at the end of next turn', offers)).join('');
-  return `<div class="strip" aria-label="Forecast">${cells}</div>${offerRows}`;
+  // a long view (Libri Sibyllini: the whole day) scrolls sideways instead of squeezing ten turns into a phone's width
+  const seen = Math.max(0, Math.min(T, horizon) - s.turn + 1);
+  return `<div class="strip${seen > 4 ? ' long' : ''}" aria-label="Forecast">${cells}</div>${offerRows}`;
 }
 
 /** A price in denarii: green when affordable now, red when not. */
@@ -1761,6 +1856,7 @@ function renderStats() {
     rerender: () => render(),
     copy: copyText,
     bugs: bugsData,
+    ...(social?.eraseUser ? { erase: social.eraseUser } : {}),
     setBug: async (id, status) => {
       const r = await social?.bugStatus?.(id, status).catch(() => null);
       if (r && bugsData) bugsData = bugsData.map((b) => (b.id === id ? r : b));
@@ -1851,10 +1947,11 @@ function renderResults() {
     const btn = me || !day?.username ? '' : `<button class="follow ${rival ? 'on' : ''}" data-follow="${esc(r.username)}" data-on="${rival ? '0' : '1'}" ${busy ? 'disabled' : ''}>${rival ? '✓ rival' : '+ rival'}</button>`;
     return `<tr class="${me ? 'mine' : rival ? 'rival' : ''}"><td>${r.rank}</td><td>${avatar(r.username)}${esc(r.username)} ${btn}</td><td>${r.score}${r.late ? ' <span title="Played after the day" class="latemark">⏱</span>' : ''}</td></tr>`;
   }).join('');
+  const shareCard = shareSection(); // sharing in one card, right under the score
   const myRowBelow = lb?.me && lb.me.rank > 10 ? `<div class="lbme">…<span>#${lb.me.rank}</span> ${day?.username ? `${avatar(day.username)}${esc(day.username)}` : "you"} <b>${day?.me?.total ?? ""}</b></div>` : '';
   $('app').innerHTML = `
   <div class="results">
-    <div class="rtop"><b>All Roads Lead to Rome</b> <span class="muted">· ${niceDate()}</span>
+    <div class="rtop"><b>All Roads Lead to Rome</b> <span class="muted"><i class="rsep">· </i>${niceDate()}</span>
       <span class="icons">${SKIRMISHES.length && skUnlocked() ? '<button id="skquick" class="skq" title="Skirmish: a new map against Caesar">⚔️ Skirmish</button>' : ''}<button id="snd" title="${sound ? 'Sound effects on: tap to mute' : 'Sound effects off'}">${sound ? '🔊' : '🔇'}</button><button id="mus" class="${music ? '' : 'off'}" title="${music ? 'Music on: tap to stop' : 'Music off'}">🎵</button><button id="rules" title="How to play">?</button></span></div>
     <section class="hero${practice && isOver(sc, s) ? ' prac' : ''}">
       ${practice && isOver(sc, s) ? '<div class="htag">Practice · not scored</div>' : demo ? '<div class="htag">Demo · replay at will</div>' : ''}
@@ -1862,27 +1959,21 @@ function renderResults() {
       ${beat ? `<div class="wreath">${laurelSvg()}<div class="big">${b.total}</div></div>` : `<div class="big">${b.total}</div>`}
       <div class="vs">${p !== null ? (beat ? `Caesar scored ${p}: you beat him by ${b.total - p}` : `${p - b.total} short of Caesar's ${p} <span class="pct">(${pct}%)</span>`) : "Caesar didn't march this day"}</div>
       <div class="rank">${rank}${streak}</div>${practiceLine}${demoLine()}
+      <table class="brk hbrk"><tr><td>Glory from your towns</td><td>${b.glory}</td></tr>
+      <tr><td>Decree: ${sc.decree.title}</td><td>${b.decree ? '+' + b.decree : 'missed'}</td></tr>
+      <tr><td>Legions lost</td><td>${b.penalty ? '−' + b.penalty : '0'}</td></tr></table>
       ${stored ? '<div class="stalenote">This day\'s campaign was changed by a game update after you played it. Your score stands as it was recorded, but your moves can no longer be shown on the map, and Caesar\'s score may have changed.</div>' : ''}
     </section>
-    <section class="quick">
-      <button id="shareimg">🖼 Share as image</button>
-      ${social && day?.me ? '<button id="qchal">⚔️ Challenge a friend</button>' : ''}
-      ${staleResult ? '' : '<button id="tomap2">Your map</button>'}
-    </section>
+    ${shareCard ? '' : `<section class="quick"><button id="shareimg">🖼 Share as image</button>${staleResult ? '' : '<button id="tomap2">Your map</button>'}</section>`}
+    ${shareCard}
     ${voteSection()}
     ${rows ? `<section class="rcard"><h3>${demo ? 'The Demo board <span class="muted">· best run of each general</span>' : `${day?.late ? 'That day\'s' : "Today's"} generals`}</h3><table class="lb">${rows}</table>${myRowBelow}</section>` : ''}
-    ${stored ? (stored.curve ? chartSection(fin, stored.curve) : '') : chartSection(fin)}
-    ${attemptsSection()}
-    <section class="rcard">
-      <table class="brk"><tr><td>Glory from your towns</td><td>${b.glory}</td></tr>
-      <tr><td>Decree: ${sc.decree.title}</td><td>${b.decree ? '+' + b.decree : 'missed'}</td></tr>
-      <tr><td>Legions lost</td><td>${b.penalty ? '−' + b.penalty : '0'}</td></tr>
-      <tr class="tot"><td>Score</td><td>${b.total}</td></tr></table>
-    </section>
-    ${rivalsSection()}
-    ${achievementsSection()}
-    ${pastSection()}
-    ${shareSection()}
+    ${newHonoursSection()}
+    ${fold('chart', `Turn by turn against Caesar`, stored ? (stored.curve ? chartSection(fin, stored.curve) : '') : chartSection(fin))}
+    ${fold('attempts', demo ? 'Your marches' : 'Your attempts', attemptsSection())}
+    ${fold('rivals', `Your rivals${day?.rivals?.length ? ` <span class="muted">${day.rivals.length}</span>` : ''}`, rivalsSection())}
+    ${fold('honours', `Honours <span class="muted">${day?.achievements ? `${new Set(day.achievements.earned.map((e) => e.id)).size} of ${ACHIEVEMENTS.length}` : ''}</span>`, achievementsSection(true))}
+    ${fold('past', 'Past campaigns', pastSection())}
     <section class="ractions">
       ${day?.me ? `<button id="join" ${busy || joined ? 'disabled' : ''}>${joined ? 'Joined ✓' : 'Join the legion'}</button>` : ''}
       ${staleResult ? "" : `<button id="tomap">Back to your map</button>`}
@@ -1895,9 +1986,11 @@ function renderResults() {
       <button data-reset="me" ${busy ? 'disabled' : ''}>${confirmReset === 'me' ? 'Tap again to wipe your game' : 'Reset my game today'}</button>
       <button data-reset="day" ${busy ? 'disabled' : ''}>${confirmReset === 'day' ? "Tap again to wipe everyone's" : "Reset today's whole board"}</button>
       <div class="muted small">Reset mine also clears your streak record and your tutorial status. Visible to subreddit moderators only.</div>
+      ${social?.setFlag ? `<div class="flagrow"><button id="flagmarks" ${busy ? 'disabled' : ''}>Decree marks on the map: <b>${day.flags?.decreeMarks ?? true ? 'on' : 'off'}</b> · tap to switch ${day.flags?.decreeMarks ?? true ? 'off' : 'on'}</button>
+      <div class="muted small">For every player, at their next load, without a redeploy. Off draws the map as before 30 Nov.${marksBroken ? ' <b>They failed on this device this session and are off here.</b>' : ''}</div></div>` : ''}
       ${social?.journeyStatus ? `<div class="muted small">Devvit Journeys, last receipt: <code>${esc(social.journeyStatus())}</code></div>` : ''}
       ${day.tutorialStats ? `<div class="muted small">Tutorial: ${day.tutorialStats.start ?? 0} started, ${day.tutorialStats.done ?? 0} finished, ${day.tutorialStats.skip ?? 0} skipped${(() => { const sk = Object.entries(day.tutorialStats!).filter(([k]) => k.startsWith('skip@')).sort((a, b) => b[1] - a[1])[0]; return sk ? ` (most often at "${sk[0].slice(5)}")` : ''; })()}.</div>` : ''}</section>` : ''}
-    ${social?.bug ? '<div class="center"><button id="bugopen" class="bugbtn">🐞 Report a bug</button></div>' : ''}
+    <div class="center">${social?.bug ? '<button id="bugopen" class="bugbtn">🐞 Report a bug</button>' : ''}<button id="privopen" class="link small">Privacy &amp; terms</button></div>
     <div class="ver center">${versionLabel()}</div>
   </div>
   ${showRules ? rulesSheet() : ''}${challengeSheet()}${imgSheet()}${bugSheetHtml()}`;
@@ -1906,6 +1999,13 @@ function renderResults() {
   if (page && keep) page.scrollTop = keep;
   wireChart(); wireRivalPicker();
   root.querySelector('#modstats')?.addEventListener('click', () => openStats());
+  root.querySelector('#flagmarks')?.addEventListener('click', async () => {
+    if (!social?.setFlag || !day) return;
+    busy = true; render();
+    try { const f = await social.setFlag('decreeMarks', !(day.flags?.decreeMarks ?? true)); day = { ...day, flags: f }; socialMsg = `Decree marks are now ${f.decreeMarks ? 'on' : 'off'} for everyone.`; }
+    catch (e) { socialMsg = `Could not switch: ${(e as Error).message}`; }
+    busy = false; render();
+  });
   if (resultsFx && !staleResult) { resultsFx = false; fxResults(root, (i) => play('tick', i), () => sfxLater('win', 900)); fxStreak(root, 1300); }
   root.querySelectorAll<HTMLImageElement>('.av img').forEach((im) => { im.onerror = () => im.remove(); });
   void loadHistory();
@@ -1916,18 +2016,19 @@ function renderResults() {
   $('rules').onclick = () => { showRules = !showRules; render(); };
   root.querySelector('#rulesx')?.addEventListener('click', () => { showRules = false; render(); });
   root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => (b.onclick = () => { rulesTab = b.dataset.tab as typeof rulesTab; render(); }));
+  wirePrivacy();
   root.querySelectorAll('#tomap, #tomap2').forEach((x) => x.addEventListener('click', () => { view = 'map'; render(); }));
-  root.querySelector('#qchal')?.addEventListener('click', () => void doChallenge());
   root.querySelector('#shareimg')?.addEventListener('click', () => void shareResultImage());
   root.querySelector('#resubmit')?.addEventListener('click', () => { retried = true; void finish(); });
   root.querySelector('#skquick')?.addEventListener('click', () => startSkirmish(challengedBy?.sk));
   root.querySelector('#practice')?.addEventListener('click', () => startPractice());
   root.querySelector('#skirmish')?.addEventListener('click', () => startSkirmish(challengedBy?.sk));
   root.querySelector<HTMLDetailsElement>('#achdet')?.addEventListener('toggle', (ev) => { achOpen = (ev.target as HTMLDetailsElement).open; });
+  root.querySelectorAll<HTMLDetailsElement>('details.rfold').forEach((d) => d.addEventListener('toggle', () => { if (d.open) foldOpen.add(d.dataset.fold!); else foldOpen.delete(d.dataset.fold!); }));
   // tap a won medal (strip or grid): open the list on it and show how it was won
   root.querySelectorAll<HTMLElement>('[data-ach]').forEach((x) => (x.onclick = () => {
     const id = x.dataset.ach as AchId;
-    achWhy = achWhy === id && x.classList.contains('ach') ? null : id; achOpen = true; render();
+    achWhy = achWhy === id && x.classList.contains('ach') ? null : id; achOpen = true; foldOpen.add('honours'); render();
     root.querySelector(`.ach[data-ach="${id}"]`)?.scrollIntoView({ block: 'nearest', behavior: reducedMotion() ? 'auto' : 'smooth' });
   }));
   root.querySelectorAll<HTMLButtonElement>('[data-vote]').forEach((bt) => (bt.onclick = () => void doVote(bt.dataset.vote as Faction)));
@@ -2068,7 +2169,7 @@ function skirmishButton(): string {
 }
 
 /** Achievements: completion, the medals earned (with their date) and every one still to win. */
-function achievementsSection(): string {
+function achievementsSection(nested = false): string {
   const av = day?.achievements;
   if (!av) return '';
   const got = new Map(av.earned.map((e) => [e.id, e]));
@@ -2090,12 +2191,28 @@ function achievementsSection(): string {
   return `<section class="rcard achs"><h3>Achievements <span class="muted">${got.size}/${ACHIEVEMENTS.length}</span></h3>
     <div class="achbar"><i style="width:${pct}%"></i><span>${pct}%</span></div>
     <div class="achstrip">${strip}</div>
-    <details${achOpen ? ' open' : ''} id="achdet"><summary>All ${ACHIEVEMENTS.length} achievements</summary>
+    ${nested ? groups.map((g) => `<h4>${g}</h4><div class="achgrid">${ACHIEVEMENTS.filter((a) => a.group === g).map((a) => card(a.id)).join('')}</div>`).join('')
+    : `<details${achOpen ? ' open' : ''} id="achdet"><summary>All ${ACHIEVEMENTS.length} achievements</summary>
       ${groups.map((g) => `<h4>${g}</h4><div class="achgrid">${ACHIEVEMENTS.filter((a) => a.group === g).map((a) => card(a.id)).join('')}</div>`).join('')}
-    </details>
+    </details>`}
   </section>`;
 }
 let achOpen = false;
+/** Results sections folded under a summary; which ones the player opened (kept across re-renders). */
+const foldOpen = new Set<string>();
+function fold(id: string, label: string, html: string): string {
+  if (!html.trim()) return '';
+  return `<details class="rfold" data-fold="${id}"${foldOpen.has(id) ? ' open' : ''}><summary>${label}</summary>${html}</details>`;
+}
+/** Honours won on this day: always shown, while the full grid is folded. */
+function newHonoursSection(): string {
+  const av = day?.achievements;
+  if (!av) return '';
+  const today = day?.today ?? dateLabel;
+  const fresh = av.earned.filter((e) => e.date === today || e.date === dateLabel);
+  if (!fresh.length) return '';
+  return `<section class="rcard newach"><h3>New honours</h3>${fresh.map((e) => `<button type="button" class="medalbtn newmedal" data-ach="${e.id}" title="${attr(`${ACH_BY_ID[e.id].name}: ${e.why ?? ACH_BY_ID[e.id].how}`)}">${medal(e.id)}<span><b>${ACH_BY_ID[e.id].name}</b><small>${esc(e.why ?? ACH_BY_ID[e.id].how)}</small></span></button>`).join('')}</section>`;
+}
 let achWhy: AchId | null = null; // the won achievement whose story is open
 
 /** Every attempt of the day: the official (ranked) run first, then practice runs, with the personal best. */
@@ -2150,10 +2267,12 @@ function shareSection(): string {
   const idle = (day.rivals ?? []).filter((r) => r.score === null);
   const picks = !shared && idle.length ? `<div class="mentions"><div class="muted small">Challenge rivals who haven't marched yet (up to ${MAX_MENTIONS}); Reddit will notify them:</div>
     ${idle.map((r) => `<label><input type="checkbox" data-mention="${esc(r.username)}" ${mentionSel.has(r.username) ? 'checked' : ''}> u/${esc(r.username)}</label>`).join('')}</div>` : '';
-  return `<section class="rcard share"><h3>Spread the word</h3>${picks}
+  return `<section class="rcard share"><h3>Share your march</h3>${picks}
     <div class="sharebtns">
-      <button id="share" ${busy || shared ? 'disabled' : ''}>${shared ? 'Shared ✓' : mentionSel.size ? `Share & challenge ${mentionSel.size}` : 'Share result in comments'}</button>
+      <button id="share" ${busy || shared ? 'disabled' : ''}>${shared ? 'Shared ✓' : mentionSel.size ? `Share & challenge ${mentionSel.size}` : 'Post in comments'}</button>
+      <button id="shareimg">🖼 Image</button>
       <button id="challenge">⚔️ Challenge a friend</button>
+      ${staleResult ? '' : '<button id="tomap2">Your map</button>'}
     </div>
     <div class="muted small">One result comment per day. The link opens today's map and tells your friend the score to beat.</div>
   </section>`;
@@ -2192,12 +2311,11 @@ function voteBody(on: Faction[], head: string): string {
       <div class="drule">A sealed scroll. The Augurs' decree is revealed only if they win, when tomorrow begins.</div>
       <div class="deffect">Each of their decrees overturns a rule of the game. A gamble for the whole subreddit.</div>
       ${bar}</div>`;
-    const d = tomorrow(f), spec = decreeSpec(d.kind);
+    const d = tomorrow(f);
     return `<div class="dcard ${f} ${mine ? 'mine' : ''}">
       <div class="dfac">${FACTION[f].name} <span class="muted">· ${FACTION[f].motto}</span></div>
       <div class="dtitle">${d.title}</div>
       <div class="drule">${decreeRule(d)}</div>
-      <div class="deffect">${spec.effect}</div>
       ${bar}
     </div>`;
   };
@@ -2217,7 +2335,7 @@ function screenSheet(): string {
   <p class="small">From top to bottom on a phone; on a wide screen the panel sits to the right of the map, with the same pieces.</p>
   <h4>The map</h4>
   ${item('🗺️', 'Board', 'pinch or scroll to zoom, drag to move; ⤢ shows the whole map again. Tap a dashed track to build it, a town to see it, a legion\'s standard to march it.')}
-  ${item(`<span class="lensdemo"><span class="on">Roads</span><span>Military</span></span>`, 'Roads / Military', 'two ways to look at the board. Military paints shielded roads gold and doomed roads red; it switches on by itself when trouble is coming.')}
+  ${item(`<span class="lensdemo"><span class="on">Roads</span><span>Military</span>${marksOn() ? '<span>Decree</span>' : ''}</span>`, marksOn() ? 'Roads / Military / Decree' : 'Roads / Military', `${marksOn() ? 'three' : 'two'} ways to look at the board. Military paints shielded roads gold and doomed roads red; it switches on by itself when trouble is coming.${marksOn() ? " Decree draws in green what today's decree counts; it switches on by itself when you act on the decree or it is at stake, and Military wins when both would." : ''}`)}
   ${item('<span class="tstars-demo">★★★<span class="cdemo">D</span></span>', 'Under a town', 'its stars (glory a turn) and coins (denarii a turn), then the icons of events that will strike it. Tap any of them for an explanation.')}
   ${item('<span class="badge-demo">⚓</span>', 'Beside a name', 'an anchor for a port, a watchtower for a frontier town.')}
   <h4>The panel</h4>
@@ -2234,7 +2352,9 @@ function screenSheet(): string {
   </div>`;
 }
 
-let rulesTab: 'rules' | 'events' | 'map' | 'ui' = 'rules';
+let rulesTab: 'rules' | 'events' | 'map' | 'ui' | 'privacy' = 'rules';
+/** "Delete my data": 0 shown, 1 asking for confirmation, 2 in progress. */
+let delStage: 0 | 1 | 2 = 0;
 /** Illustrated legend for the "?" sheet, drawn with the same art as the board. */
 function legendSheet(): string {
   const ic = (vb: string, inner: string, w = 64, h = 44) => `<svg viewBox="${vb}" width="${w}" height="${h}" aria-hidden="true">${inner}</svg>`;
@@ -2266,6 +2386,7 @@ function legendSheet(): string {
   ${row(ic('-36 -30 72 52', settlement(2, true, '#f0b81c') + flame(-8, -2, 0.9) + flame(9, 2, 0.8) + '<g class="siegebadge" transform="translate(20,-16)"><circle r="10"/><text y="4.4">2</text></g>'), 'Besieged', `cut off from the castra: it burns when the red number runs out (${R.siegeTurns} turns). Reconnect it in time.`)}
   ${row(ic('-30 -24 60 46', settlement(2, true, '#f0b81c') + '<g class="warnbadge" transform="translate(18,-14)"><circle r="10"/><text y="4.6">!</text></g>'), 'At risk', 'the forecast will cut this town off.')}
   <h4>Roads and armies</h4>
+  ${marksOn() ? row(ic('-40 -14 80 28', '<path d="M-36,0 H36" stroke="#2e8b3e" stroke-width="7" stroke-linecap="round"/><path d="M-36,0 H36" stroke="#e9f6e2" stroke-width="2.4" stroke-dasharray="1 8" stroke-linecap="round"/>'), 'Decree (green)', "(decree lens) what today's decree counts: green roads, a dashed green line, green tags with its bonus. They change as you play; the decree chip sums them up.") : ''}
   ${row(ic('-30 -14 60 28', road('open') + '<g class="mile" transform="translate(0,0)"><path d="M-8,10 L-8,-4 Q-8,-11 0,-11 Q8,-11 8,-4 L8,10 Z"/><text y="4.5">3</text></g>'), 'Track', 'a road you can build; tap it. Hover (or press and hold) to see which towns it links and what it pays. A red price means you cannot afford it yet.')}
   ${row(ic('-30 -14 60 28', road('built')), 'Paved road', 'built and holding.')}
   ${row(ic('-30 -14 60 28', '<path d="M-28,0 H28" stroke="#3b2a1a" stroke-opacity=".55" stroke-width="9" stroke-dasharray="14 9"/><rect x="-18" y="-4" width="5" height="4" class="block" transform="rotate(30 -16 -2)"/><rect x="10" y="2" width="5" height="4" class="block"/><g class="ruinbadge"><rect x="-17" y="-10" width="34" height="20" rx="10"/><path d="M-10,-5 l5,5 m0,-5 l-5,5"/><text x="5" y="4.5">2</text></g>'), 'Destroyed', `rubble: it can be rebuilt when the number reaches 0 (${R.rubbleTurns} turns).`)}
@@ -2365,20 +2486,19 @@ function coachBubble(): string {
 }
 function tutPromptSheet(): string {
   return `<div class="sheet tutsheet"><div class="sheetbox tutbox"><div class="dk">All Roads Lead to Rome</div><h2>First time in Gaul?</h2>
-    <p>A two-minute guided campaign: build roads, read the forecast, move a legion and weather a revolt.</p>
+    <p>A two-minute guided campaign: build roads, read the forecast, move a legion, weather a revolt and garrison a town.</p>
     <button id="tutstart" class="primary">Start the tutorial</button><button id="tutno" class="link">Skip, I know the roads</button></div></div>`;
 }
 function decreeSheet(): string {
   if (sc.decree.kind === 'none') return '';
-  const d = sc.decree, spec = decreeSpec(d.kind), ds = decreeStatus(sc, s), started = log.length > 0;
+  const d = sc.decree, ds = decreeStatus(sc, s), started = log.length > 0;
   const fac = `${FACTION[d.faction].name} · ${FACTION[d.faction].motto}${d.faction === 'augures' ? ' · the Sibylline Books were opened' : ''}`;
   return `<div class="sheet decreesheet"><div class="sheetbox decreebox ${d.faction}">
     <div class="dk">Decree of the Senate · ${sk ? `Skirmish #${sk.entry.id}` : niceDate()}</div>
     <div class="dfac">${fac}</div>
     <h2>📜 ${d.title}</h2>
     <p class="drule">${decreeRule(d)}</p>
-    <p class="deffect">${spec.effect}</p>
-    ${started ? `<div class="dprog">So far: ${ds.progress}${ds.bonus ? ` · <b>+${ds.bonus}★</b> at the end of the game` : ''}</div>` : '<div class="dprog">“Every turn, adding up” bonuses are paid at the end of each turn and add up; “at the end of the game” bonuses are paid once, after turn 10. Tap the decree banner any time to read it again.</div>'}
+    ${started ? `<div class="dprog">So far: ${ds.progress}${ds.bonus ? ` · <b>+${ds.bonus}★</b> at the end of the game` : ''}</div>` : ''}
     <button id="decreego" class="primary">${started ? 'Back to the campaign' : 'March on Gaul'}</button>
   </div></div>`;
 }
@@ -2415,7 +2535,7 @@ function gloryTip(y: ReturnType<typeof yieldPerTurn>): string {
 function miniBar(y: ReturnType<typeof yieldPerTurn>, ds: ReturnType<typeof decreeStatus>, idle: number, threat: boolean): string {
   const gain = (n: number) => (n ? `<small>${signed(n)}</small>` : '');
   const dec = ds.bonus ? `+${ds.bonus}` : s.dGlory ? `+${s.dGlory}` : '';
-  const decTip = `${sc.decree.title}: ${decreeRule(sc.decree)} (${ds.progress}). Tap to read the decree.`;
+  const decTip = `${sc.decree.title}: ${decreeRule(sc.decree)} (${decreeChip()}). Tap to read the decree.`;
   return `<div class="mini">
     <span class="mstat money" data-tip="${attr(`Treasury: ${s.denarii} denarii, ${signed(netIncome(y))} at the end of this turn${y.purseDebt ? ` (${y.purseDebt} of it repays the loan)` : ''}.`)}"><i class="mico coin">${COIN}</i><b data-ctr="denarii">${s.denarii}</b>${gain(netIncome(y))}</span>
     <span class="mstat money" data-tip="${attr(gloryTip(y))}"><i class="mico star">★</i><b data-ctr="glory">${gloryShown()}</b>${isOver(sc, s) ? '' : gain(y.glory + y.bonusGlory)}${lostCost()}</span>
@@ -2506,7 +2626,7 @@ function eventsSheet(): string {
 }
 function rulesSheet(): string {
   const R = sc.rules;
-  const tabs = `<div class="tabs"><button data-tab="rules" class="${rulesTab === 'rules' ? 'on' : ''}">How to play</button><button data-tab="events" class="${rulesTab === 'events' ? 'on' : ''}">Events</button><button data-tab="map" class="${rulesTab === 'map' ? 'on' : ''}">Reading the map</button><button data-tab="ui" class="${rulesTab === 'ui' ? 'on' : ''}">The screen</button></div>`;
+  const tabs = `<div class="tabs"><button data-tab="rules" class="${rulesTab === 'rules' ? 'on' : ''}">How to play</button><button data-tab="events" class="${rulesTab === 'events' ? 'on' : ''}">Events</button><button data-tab="map" class="${rulesTab === 'map' ? 'on' : ''}">Reading the map</button><button data-tab="ui" class="${rulesTab === 'ui' ? 'on' : ''}">The screen</button><button data-tab="privacy" class="${rulesTab === 'privacy' ? 'on' : ''}">Privacy</button></div>`;
   const rules = `<ul>
     <li><b>Roads</b> (tracks with a milestone showing the cost) link towns to the castra. Linked towns turn Roman and pay their ★ in glory every turn; 3★+ towns also pay denarii.</li>
     <li><b>Events</b> are scattered over each day's ${R.turns} turns, different every day, and each one strikes a tribe. They come in three kinds:
@@ -2518,8 +2638,47 @@ function rulesSheet(): string {
     <li><b>The Senate's decree</b> changes the day's rules or pays a bonus (📜 banner). After playing, vote for tomorrow's: the <b>Populares</b> (glory and ambition) or the <b>Optimates</b> (order and caution). Some nights the <b>Augures</b> join the ballot with a sealed decree that overturns a rule of the game.</li>
     <li><b>Score</b> = glory + Senate decree bonus − lost legions. Beat Caesar's score.</li></ul>
     <button id="tutreplay">Replay the tutorial</button>`;
-  return `<div class="sheet"><div class="sheetbox"><button id="rulesx" class="x">×</button>${tabs}${rulesTab === 'rules' ? rules : rulesTab === 'events' ? eventsSheet() : rulesTab === 'ui' ? screenSheet() : legendSheet()}<div class="sheetfoot"><button id="mus2" class="link">${music ? 'Music: on · turn off' : 'Music: off · turn on'}</button>${social?.bug ? ' · <button id="bugopen" class="link">🐞 Report a bug</button>' : ''}</div><div class="ver">${versionLabel()}</div></div></div>`;
+  return `<div class="sheet"><div class="sheetbox"><button id="rulesx" class="x">×</button>${tabs}${rulesTab === 'rules' ? rules : rulesTab === 'events' ? eventsSheet() : rulesTab === 'ui' ? screenSheet() : rulesTab === 'privacy' ? privacySheet() : legendSheet()}<div class="sheetfoot"><button id="mus2" class="link">${music ? 'Music: on · turn off' : 'Music: off · turn on'}</button>${social?.bug ? ' · <button id="bugopen" class="link">🐞 Report a bug</button>' : ''}</div><div class="ver">${versionLabel()}</div></div></div>`;
 }
+/** The Privacy tab: the short version of the policy, links to the full texts, and "Delete my data". */
+function privacySheet(): string {
+  const items = PRIVACY_SUMMARY.map(([h, t]) => `<p class="small"><b>${esc(h)}.</b> ${esc(t)}</p>`).join('');
+  const links = social?.openUrl ? `<p class="small"><button id="lgpriv" class="link">Full privacy policy</button> · <button id="lgterms" class="link">Terms of use</button> <span class="muted">(updated ${LEGAL_UPDATED})</span></p>`
+    : `<p class="small muted">Full texts: ${esc(PRIVACY_URL)} and ${esc(TERMS_URL)} (updated ${LEGAL_UPDATED}).</p>`;
+  const who = day?.username;
+  const del = !social?.deleteData || !who ? '<p class="small muted">Log in to Reddit to delete the data the game keeps about you.</p>'
+    : delStage === 0 ? '<div class="center"><button id="deldata" class="danger">Delete my data</button></div>'
+    : `<div class="delbox"><p class="small"><b>Erase everything the game keeps about u/${esc(who)}?</b> Your campaigns, places on every leaderboard, streak, honours, skirmish scores, votes, rivals and followers, and bug reports. Your flair here is removed. Comments you posted stay on Reddit until you delete them. <b>This cannot be undone.</b></p>
+      <div class="center"><button id="delyes" class="danger" ${delStage === 2 ? 'disabled' : ''}>${delStage === 2 ? 'Deleting…' : 'Yes, delete everything'}</button><button id="delno" ${delStage === 2 ? 'disabled' : ''}>Cancel</button></div></div>`;
+  return `<div class="rulesbody">${items}${links}${del}</div>`;
+}
+/** Wire the Privacy tab's buttons (the rules sheet is drawn by every view). */
+function wirePrivacy() {
+  root.querySelector('#privopen')?.addEventListener('click', () => { rulesTab = 'privacy'; showRules = true; render(); });
+  root.querySelector('#lgpriv')?.addEventListener('click', () => social?.openUrl?.(PRIVACY_URL));
+  root.querySelector('#lgterms')?.addEventListener('click', () => social?.openUrl?.(TERMS_URL));
+  root.querySelector('#deldata')?.addEventListener('click', () => { delStage = 1; render(); });
+  root.querySelector('#delno')?.addEventListener('click', () => { delStage = 0; render(); });
+  root.querySelector('#delyes')?.addEventListener('click', async () => {
+    if (!social?.deleteData || delStage === 2) return;
+    delStage = 2; render();
+    try {
+      const r = await social.deleteData();
+      // this device's copies too (saved runs, tips seen, tutorial done, display settings), then start afresh
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k?.startsWith('arlr.')) localStorage.removeItem(k); }
+        localStorage.setItem('arlr.deleted', `${r.days}|${r.bugs}`);
+      } catch { /* storage blocked */ }
+      location.reload();
+      return;
+    } catch (e) {
+      delStage = 1;
+      say(`Could not delete your data: ${(e as Error).message}. Please try again, or send a message to the moderators.`, 8000);
+    }
+    render();
+  });
+}
+
 function pickLegion(i: number) {
   if (tut && !['standard', 'march'].includes(TUT_STEPS[tut.step]!.id)) { say('Follow the highlighted step, or skip the tutorial.', 2500); render(); return; }
   if (moving === i) { moving = null; render(); return; }
@@ -2542,16 +2701,20 @@ function render() {
   const idle = s.legions.filter((p, i) => p === sc.castra && !s.moved[i]).length;
   const threat = visibleEvents(sc, s.turn, s).some(isThreat);
   lens = moving !== null ? 'military' : lensOverride ?? autoLens();
+  if (lens === 'decree' && !marksOn()) lens = 'map';
   const ds = decreeStatus(sc, s);
   const prevWrap = root.querySelector<HTMLElement>('.mapwrap');
   if (prevWrap) mapArea = { w: prevWrap.clientWidth, h: prevWrap.clientHeight };
   boardRotated = chooseOrientation();
   // phones and narrow posts: no header; everything it held sits in one bar above the buttons
   const compact = !nativeWide() && !sideways;
+  // the long forecast keeps its sideways scroll while the player acts; a new turn starts it back at the current turn
+  const stripX = stripTurn === s.turn ? root.querySelector<HTMLElement>('.strip.long')?.scrollLeft ?? 0 : 0;
+  stripTurn = s.turn;
   $('app').innerHTML = `
   <div class="layout${compact ? ' compact' : ''}">
     <section class="mapcol"><div class="mapwrap${cam.z > 1.02 ? ' zoomed' : ''}"><div class="bgslot"></div>${svg()}${over ? '<div class="dusk" aria-hidden="true"></div>' : ''}
-    <div class="lens"><button data-lens="map" class="${lens === 'map' ? 'on' : ''}">Roads</button><button data-lens="military" class="${lens === 'military' ? 'on' : ''}">Military</button></div>
+    <div class="lens"><button data-lens="map" class="${lens === 'map' ? 'on' : ''}">Roads</button><button data-lens="military" class="${lens === 'military' ? 'on' : ''}">Military</button>${marksOn() && !over ? `<button data-lens="decree" class="${lens === 'decree' ? 'on' : ''}" title="${attr(decreeAtStake() ?? `What ${sc.decree.title} counts, on the map`)}">Decree</button>` : ''}</div>
     <div class="rprev" style="display:none"></div>
 <button id="zoomreset" class="${cam.z > 1.02 ? 'show' : ''}" title="Show the whole map" aria-label="Show the whole map">⤢</button></div>
     ${tut ? `<div class="dock bottom">${coachBubble()}${msg ? `<div class="msg"><span>${msg}</span><button id="msgx" aria-label="Close">×</button></div>` : ''}</div>` : ''}
@@ -2563,7 +2726,7 @@ function render() {
         <span class="leg-inline${idle && threat && !over ? ' idlewarn' : ''}" title="${idle ? `${pl(idle, 'legion')} idle at the castra` : 'Legions'}">· ⚑ ${s.legions.length}${idle && !over ? `<span class="idletag">· ${idle} idle</span>` : ''}</span></div>
       <div class="stats legline${idle && !over ? ' idle' : ''}"><span class="legcount">⚑ ${pl(s.legions.length, 'legion')}${idle ? ' · ' : ''}</span>${idle && !over ? `<span class="${threat ? 'nudge' : 'muted'}">${idle} idle at the castra${threat ? ' while a revolt looms' : ''}</span>` : ''}</div>
       ${tut && tutStepId() !== 'decree' && !tutDecreeSeen ? '' : `<button class="decree ${sc.decree.faction}" id="decree" title="Read the Senate's decree"><b>📜 ${sc.decree.title}</b> <span class="dnow ${ds.bonus || s.dGlory ? 'on' : ''}">${ds.bonus ? `+${ds.bonus} now` : s.dGlory ? `+${s.dGlory} so far` : 'not yet'}</span>
-        <span class="dtext">${decreeRule(sc.decree)} <span class="muted">(${ds.progress})</span></span><span class="dread">Read ›</span></button>`}</header>`}
+        <span class="dtext">${decreeRule(sc.decree)} <span class="muted">(${decreeChip()})</span></span><span class="dread">Read ›</span></button>`}</header>`}
       <div class="sidebody">${over ? `<div class="overnote">The campaign is over${sk ? ' (skirmish)' : practice ? ' (practice run)' : ''}. Take a last look at your roads.</div><button id="verdict" class="verdict">${sk ? 'Skirmish over · see results' : practice ? 'Practice over · see results' : busy ? 'The Senate deliberates…' : "🏛️ Hear the Senate's verdict"}</button>` : `${statusLine()}${townPanel()}<div class="forecast">${forecast()}</div>`}</div>
       ${compact ? miniBar(y, ds, idle, threat) : ''}
       ${over ? '' : `<div class="bar"><button id="recruit">Recruit legion ${costTag(recruitCost(sc, s))}</button>
@@ -2572,6 +2735,10 @@ function render() {
     </aside>
   </div>
     ${showRules ? rulesSheet() : ''}${decreeModal ? decreeSheet() : ''}${tutPrompt ? tutPromptSheet() : ''}${bugSheetHtml()}`;
+  if (stripX) { const st = root.querySelector<HTMLElement>('.strip.long'); if (st) st.scrollLeft = stripX; }
+  // the decree lens came up by itself: its marks pulse twice so the eye finds them (CSS; not under reduced motion)
+  if (lens === 'decree' && lastLens !== 'decree' && lensOverride === null) root.querySelector('.decree-marks')?.classList.add('pulse');
+  lastLens = lens;
   attachBoard();
   wireMapExtras();
   root.querySelectorAll('.coach .where').forEach((el) => (el.textContent = castraWhere()));
@@ -2609,7 +2776,7 @@ function render() {
     (b.onclick = () => { const v = b.dataset.lens as typeof lens; lensOverride = v === autoLens() ? null : v; render(); }));
   root.querySelector<HTMLButtonElement>('#turn')?.addEventListener('click', () => setSideways(!sideways));
   $('app').classList.toggle('sideways', sideways && !nativeWide());
-  root.querySelector('#decree')?.addEventListener('click', () => { decreeModal = true; track('decree_read'); render(); });
+  root.querySelector('#decree')?.addEventListener('click', () => { decreeModal = true; decreeTouch = true; if (tut) tutDecreeRead = true; if (lensOverride === 'map') lensOverride = null; track('decree_read'); render(); });
   if (decreeModal && decreeIntro) { decreeIntro = false; fxDecreeOpen(root, FACTION_COL[sc.decree.faction] ?? '#8b1a1a'); sfxLater('crack', 400); }
   root.querySelector('#decreego')?.addEventListener('click', () => {
     try { localStorage.setItem(decreeSeenKey(storeKey()), '1'); } catch { /* storage unavailable */ }
@@ -2622,6 +2789,7 @@ function render() {
   $('rules').onclick = () => { showRules = !showRules; render(); };
   root.querySelector('#rulesx')?.addEventListener('click', () => { showRules = false; render(); });
   root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => (b.onclick = () => { rulesTab = b.dataset.tab as typeof rulesTab; render(); }));
+  wirePrivacy();
   root.querySelector('#msgx')?.addEventListener('click', () => { say('', 0); render(); });
   root.querySelector('#verdict')?.addEventListener('click', () => { view = 'results'; resultsFx = true; render(); });
   root.querySelector('#skleave')?.addEventListener('click', () => leaveSkirmish());

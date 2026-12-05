@@ -16,3 +16,6 @@ export type BugContext = {
 };
 
 export type BugReport = { id: string; at: number; user: string | null; text: string; ctx: BugContext; status: BugStatus };
+
+/** How long a bug report is kept, in days (stated in the privacy policy). */
+export const BUG_TTL_DAYS = 90;

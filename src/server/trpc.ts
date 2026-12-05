@@ -8,13 +8,13 @@ import type { DailyPostData } from '../shared/daily';
 import {
   castDemoVote, castVote, challengeLine, submitDemo, rivalPlan, getPractice, submitPractice, getAchievements, awardFor, skirmishRecords, skirmishUnlocked, submitSkirmish, avatarsFor, flairInputs, checkShare, factionFor, flairFor, followRival, GameError, resetDay, resetPlayer, rivalsFor,
   unfollowRival, getMyVote, getResult, getStreak, getVotes, historyFor, LATE_POLICIES, leaderboard, shareText,
-  recordChallenges, recordTutorial, settleDay, submitResult, tutorialDone, tutorialStats, wouldRank,
+  deletePlayer, recordChallenges, recordTutorial, settleDay, submitResult, tutorialDone, tutorialStats, wouldRank,
 } from './core/game';
 import type { LatePolicy } from './core/game';
 import type { AchId } from '../shared/achievements';
 import { ensureTodayPost } from './core/post';
-import { ACT_KINDS, ACT_MODES, modStats, recordActivity } from './core/stats';
-import { BugLimit, listBugs, newBugCount, setBugStatus, submitBug } from './core/bugs';
+import { ACT_KINDS, ACT_MODES, forgetActivity, modStats, recordActivity } from './core/stats';
+import { BugLimit, deleteBugsBy, listBugs, newBugCount, setBugStatus, submitBug } from './core/bugs';
 import { BUG_LIMITS } from '../shared/bugs';
 
 const t = initTRPC.context<Context>().create({ transformer });
@@ -59,6 +59,13 @@ const isDemo = () => !!(context.postData as Partial<DailyPostData> | undefined)?
 async function postKey(): Promise<string> { return isDemo() ? DEMO_KEY : postDate(); }
 
 /** The subreddit's late-play rule (moderator setting `latePlay`, default: flagged). */
+/** Server switches moderators flip without a redeploy (redis hash `flags`, '1'/'0'); defaults when unset. */
+const FLAG_DEFAULTS = { decreeMarks: true };
+type Flags = typeof FLAG_DEFAULTS;
+async function getFlags(): Promise<Flags> {
+  const raw = await redis.hGetAll('flags').catch(() => ({} as Record<string, string>));
+  return { decreeMarks: raw.decreeMarks === undefined ? FLAG_DEFAULTS.decreeMarks : raw.decreeMarks === '1' };
+}
 async function latePolicy(): Promise<LatePolicy> {
   try {
     const v = await settings.get<string | string[]>('latePlay');
@@ -87,7 +94,7 @@ async function dayState(date: string, username: string | undefined, fresh: AchId
     username ? getMyVote(date, username) : Promise.resolve(null),
     username ? getStreak(username) : Promise.resolve(null),
   ]);
-  const [mod, rivals, policy] = await Promise.all([isMod(username), username ? rivalsFor(date, username) : Promise.resolve([]), latePolicy()]);
+  const [mod, rivals, policy, flags] = await Promise.all([isMod(username), username ? rivalsFor(date, username) : Promise.resolve([]), latePolicy(), getFlags()]);
   const today = dateKey();
   // a late play kept off the board (policy "ontime"): where it would have placed
   const offBoard = me && !lb.me && !demo ? await wouldRank(date, me.total) : null;
@@ -98,7 +105,7 @@ async function dayState(date: string, username: string | undefined, fresh: AchId
   const skirmish = username ? { unlocked: await skirmishUnlocked(username, dateKey(), demo), records: await skirmishRecords(username) } : null;
   // an older day's post links to today's (and creates it if the scheduled job failed)
   const todayPost = demo || date < today ? await ensureTodayPost(today).catch(() => null) : null;
-  return { date: demo ? DEMO_DATE : date, demo, faction, par, username: username ?? null, leaderboard: lb, votes, me, myVote, streak, today, isMod: mod, rivals,
+  return { flags, date: demo ? DEMO_DATE : date, demo, faction, par, username: username ?? null, leaderboard: lb, votes, me, myVote, streak, today, isMod: mod, rivals,
     policy, late: !demo && date < today, todayPost, offBoard, tutorialDone: tutorial, tutorialStats: mod ? await tutorialStats() : null, bugsNew: mod ? await newBugCount() : 0, practice, achievements, skirmish, avatars };
 }
 
@@ -169,13 +176,13 @@ export const appRouter = t.router({
 
     /** Record a finished Skirmish (pool map): unranked, personal best per map. */
     skirmish: publicProcedure
-      .input(z.object({ id: z.number().int().min(1).max(10000), actions: z.array(ActionSchema).max(400) }))
+      .input(z.object({ id: z.number().int().min(1).max(10000), actions: z.array(ActionSchema).max(400), challenged: z.boolean().optional() }))
       .mutation(async ({ input }) => {
         const username = await reddit.getCurrentUsername();
         if (!username) throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Log in to keep your skirmish scores' });
         let fresh: AchId[] = [];
-        try { fresh = (await submitSkirmish(username, input.id, input.actions, dateKey(), isDemo())).fresh; } catch (e) { asTrpc(e); }
-        return { unlocked: true, records: await skirmishRecords(username), achievements: await getAchievements(username, dateKey(), fresh) };
+        try { fresh = (await submitSkirmish(username, input.id, input.actions, dateKey(), isDemo(), input.challenged ?? false)).fresh; } catch (e) { asTrpc(e); }
+        return { unlocked: await skirmishUnlocked(username, dateKey(), isDemo()), records: await skirmishRecords(username), achievements: await getAchievements(username, dateKey(), fresh) };
       }),
 
     /** A followed rival's moves for this post's day, once the player has finished it. */
@@ -243,6 +250,49 @@ export const appRouter = t.router({
         if (input.scope === 'me') await resetPlayer(date, username!);
         else await resetDay(date);
         return dayState(date, username);
+      }),
+
+    /**
+     * "Delete my data" (privacy policy, right to erasure): every trace of the player in the game's storage, their bug
+     * reports, and the flair the game set. The client asks twice and sends the literal word. Returns a fresh day view.
+     */
+    deleteMyData: publicProcedure
+      .input(z.object({ confirm: z.literal('DELETE') }))
+      .mutation(async () => {
+        const username = await reddit.getCurrentUsername();
+        if (!username) throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Log in to delete your data' });
+        const { days } = await deletePlayer(username, dateKey());
+        const bugs = await deleteBugsBy(username);
+        await forgetActivity(username, dateKey());
+        try { await reddit.removeUserFlair(context.subredditName, username); } catch (e) { console.warn(`flair removal failed: ${e}`); }
+        console.log(`deleteMyData: ${days} campaigns, ${bugs} bug reports`); // no name in the logs
+        return { days, bugs, day: await dayState(await postKey(), username) };
+      }),
+
+    /** Moderators: flip a server switch for everyone (the decree marks), effective at each player's next load. */
+    setFlag: publicProcedure
+      .input(z.object({ name: z.literal('decreeMarks'), on: z.boolean() }))
+      .mutation(async ({ input }) => {
+        const username = await reddit.getCurrentUsername();
+        if (!(await isMod(username))) throw new TRPCError({ code: 'FORBIDDEN', message: 'Moderators only' });
+        await redis.hSet('flags', { [input.name]: input.on ? '1' : '0' });
+        console.log(`flag ${input.name} = ${input.on} by a moderator`);
+        return getFlags();
+      }),
+
+    /** Moderators: the same erasure for a named player (a modmail request, or a deleted Reddit account). */
+    eraseUser: publicProcedure
+      .input(z.object({ username: z.string().regex(/^(u\/)?[A-Za-z0-9_-]{3,20}$/), confirm: z.literal('ERASE') }))
+      .mutation(async ({ input }) => {
+        const username = await reddit.getCurrentUsername();
+        if (!(await isMod(username))) throw new TRPCError({ code: 'FORBIDDEN', message: 'Moderators only' });
+        const who = input.username.replace(/^u\//i, '');
+        const { days } = await deletePlayer(who, dateKey());
+        const bugs = await deleteBugsBy(who);
+        await forgetActivity(who, dateKey());
+        try { await reddit.removeUserFlair(context.subredditName, who); } catch { /* deleted accounts have none to remove */ }
+        console.log(`eraseUser by a moderator: ${days} campaigns, ${bugs} bug reports`);
+        return { days, bugs };
       }),
 
     /** Game client telemetry for the moderator stats: the game was opened, a campaign started or finished. Never fails. */

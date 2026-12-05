@@ -476,6 +476,6 @@ test('decree rules name resources by their icons and say when they pay', () => {
   for (const d of DECREES) {
     const r = d.rule(typeof d.vars.param === 'number' ? d.vars.param : 5);
     expect(r, d.kind).not.toMatch(/\b(glory|denarii|denarius|dusk)\b/i);
-    if (/★/.test(r)) expect(r, d.kind).toMatch(/At the end of the game:|Every turn, adding up:/);
+    if (/★/.test(r)) expect(r, d.kind).toMatch(/At the end of the game:|Every turn:/);
   }
 });

@@ -1,6 +1,8 @@
 import './arlr/splash.css';
 
-import { context, navigateToPost, requestExpandedMode } from '@devvit/web/client';
+import { context, getShareData, navigateToPost, requestExpandedMode } from '@devvit/web/client';
+import { keepChallenge, parseChallenge } from './challenge';
+import { skirmish } from '../shared/skirmish';
 import { StrictMode, useEffect, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -80,6 +82,34 @@ export const Splash = () => {
   const atRisk = !played && init?.streak && init.streak.streak >= 2 && init.streak.last === addDays(date, -1) ? init.streak.streak : 0;
   const open = (e: MouseEvent<HTMLButtonElement>) => requestExpandedMode(e.nativeEvent, 'game');
   const today = date === dateKey();
+  // a friend's challenge link: Reddit gives its payload to this card; keep it for the game window (challenge.ts)
+  const [ch] = useState(() => {
+    let raw: string | undefined, post: string | undefined;
+    try { raw = getShareData(); } catch { raw = undefined; }
+    try { post = context?.postId; } catch { post = undefined; }
+    keepChallenge(raw, post);
+    return parseChallenge(raw);
+  });
+  const chMap = ch?.sk !== undefined ? skirmish(ch.sk) : null;
+
+  if (ch && (chMap || (ch.sk === undefined && !played))) {
+    // ---- a challenge: the card says whose, on which map, and the button opens straight into it
+    return (
+      <div className="splash">
+        <MiniMap sc={chMap ? chMap.scenario : sc} />
+        <div className="card">
+          <h1>All Roads Lead to Rome</h1>
+          <div className="sub">⚔️ A challenge from <b className="who">u/{ch.from}</b></div>
+          <div className="target">
+            u/{ch.from} scored <b>{ch.score}</b> <i className="rico glory" aria-hidden="true">★</i>glory on {chMap ? <>Skirmish map #{chMap.entry.id} (Caesar: {chMap.entry.par})</> : <>the map of {pretty}{par !== null ? <> (Caesar: {par})</> : null}</>}. Can you beat it?
+          </div>
+          <button className="play" onClick={open}>Take the challenge</button>
+          <div className="foot">{chMap ? <>A one-off map, unranked.{played ? null : <> Today’s campaign stays waiting for you.</>}</> : 'Ranked: one campaign a day.'}{init && !init.username ? <><br />Log in to Reddit to save your score.</> : null}</div>
+          <div className="ver">{versionLabel()}</div>
+        </div>
+      </div>
+    );
+  }
 
   if (pd.demo) {
     // ---- the Demo: one frozen map, endless scored runs, its own board; first-timers get the guided campaign

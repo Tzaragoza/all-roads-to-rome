@@ -2,11 +2,12 @@ import './arlr/game.css';
 
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { context, getShareData, navigateToPost, showShareSheet } from '@devvit/web/client';
+import { context, getShareData, navigateTo, navigateToPost, showShareSheet } from '@devvit/web/client';
 import { mountGame } from './arlr/app';
 import { bootDone, bootPaint } from './arlr/boot';
 import { versionLabel } from './arlr/version';
 import type { Challenge, DayView, Social } from './arlr/app';
+import { takeChallenge } from './challenge';
 import { dailyScenario, dateKey } from '../shared/daily';
 import type { DailyPostData } from '../shared/daily';
 import type { Faction } from '../shared/engine';
@@ -64,6 +65,7 @@ function journey(e: JourneyEvent) {
 type Init = Awaited<ReturnType<typeof trpc.day.init.query>>;
 
 const toView = (d: Init): DayView => ({
+  flags: d.flags,
   par: d.par, username: d.username, me: d.me, myVote: d.myVote, votes: d.votes, streak: d.streak, leaderboard: d.leaderboard,
   isMod: d.isMod, rivals: d.rivals, policy: d.policy, late: d.late, offBoard: d.offBoard, today: d.today,
   tutorialDone: d.tutorialDone, tutorialStats: d.tutorialStats, practice: d.practice, achievements: d.achievements, skirmish: d.skirmish, avatars: d.avatars,
@@ -82,31 +84,30 @@ const social: Social = {
   subscribe: async () => { await trpc.day.subscribe.mutate(); },
   reset: async (scope) => toView(await trpc.day.debugReset.mutate({ scope })),
   history: async () => (await trpc.day.history.query()).days,
-  skirmish: async (id, actions) => trpc.day.skirmish.mutate({ id, actions }),
+  skirmish: async (id, actions, challenged) => trpc.day.skirmish.mutate({ id, actions, challenged }),
   journey,
   journeyStatus: () => lastReceipt,
   practice: async (actions) => toView(await trpc.day.practice.mutate({ actions })),
   rivalPlan: async (username) => { const r = await trpc.day.rivalPlan.query({ username }); return { actions: r?.actions ?? null, fresh: r?.fresh ?? [] }; },
   openPost: (postId) => { navigateToPost(postId as `t3_${string}`, { presentation: 'expanded' }); },
+  openUrl: (url) => { navigateTo(url); },
+  deleteData: async () => { const r = await trpc.day.deleteMyData.mutate({ confirm: 'DELETE' }); return { days: r.days, bugs: r.bugs, day: toView(r.day) }; },
   tutorial: async (event, step) => { await trpc.day.tutorial.mutate({ event, step }); },
   activity: (kind, mode) => { void trpc.day.activity.mutate({ kind, mode }).catch(() => undefined); },
   modStats: async () => trpc.day.modStats.query(),
   bug: async (text, ctx) => trpc.day.bug.mutate({ text, ctx }),
   bugs: async () => trpc.day.bugs.query(),
   bugStatus: async (id, status) => trpc.day.bugStatus.mutate({ id, status }),
+  eraseUser: async (username) => trpc.day.eraseUser.mutate({ username, confirm: 'ERASE' }),
+  setFlag: async (name, on) => trpc.day.setFlag.mutate({ name, on }),
 };
 
-/** A challenge link carries who challenged you and the score to beat. */
+/** A challenge link carries who challenged you and the score to beat (challenge.ts: from the link, or from the feed card). */
 function readChallenge(): Challenge | null {
-  try {
-    const raw = getShareData();
-    if (!raw) return null;
-    const m = /^(\d{1,4})(?:\.s(\d{1,5}))?\.([A-Za-z0-9_-]{0,24})$/.exec(raw);
-    if (m) return m[3] ? { from: m[3], score: Number(m[1]), ...(m[2] ? { sk: Number(m[2]) } : {}) } : null;
-    const d = JSON.parse(raw) as { from?: unknown; score?: unknown; sk?: unknown };
-    if (!(typeof d.from === 'string' && d.from && typeof d.score === 'number')) return null;
-    return { from: d.from, score: d.score, ...(typeof d.sk === 'number' && Number.isInteger(d.sk) ? { sk: d.sk } : {}) };
-  } catch { return null; }
+  let raw: string | undefined, post: string | undefined;
+  try { raw = getShareData(); } catch { raw = undefined; }
+  try { post = context?.postId; } catch { post = undefined; }
+  return takeChallenge(raw, post);
 }
 
 export const Game = () => {

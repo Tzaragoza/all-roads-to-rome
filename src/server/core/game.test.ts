@@ -6,8 +6,11 @@ import { addDays, augurBallot, dailyScenario } from '../../shared/daily';
 import {
   castVote, factionFor, flairFor, getResult, getStreak, getVotes, historyFor, leaderboard, nextStreak, recordTutorial, shareText, submitResult,
   tutorialDone, tutorialStats, rivalPlan, followRival, getPractice, submitPractice, personalBest, rivalsFor, getAchievements, resetPlayer, submitSkirmish, skirmishRecords,
-  settleDay, recordChallenges, unfollowRival, getFollowers, skFacts,
+  settleDay, recordChallenges, unfollowRival, getFollowers, skFacts, deletePlayer,
 } from './game';
+import { redis } from '@devvit/web/server';
+import { forgetActivity, recordActivity } from './stats';
+import { skirmish } from '../../shared/skirmish';
 import { fastiFor, princepsWinners, skirmishAchievements, ACHIEVEMENTS } from '../../shared/achievements';
 
 const DATE = '2026-11-20';
@@ -268,6 +271,9 @@ test('skirmish: locked until today is played, then best and tries per map; the f
     return log;
   };
   await expect(submitSkirmish('vibia', 1, play('s1'), DATE)).rejects.toThrow(/unlock/);
+  // a friend's challenge link may be played before today's campaign; other maps stay locked
+  expect((await submitSkirmish('cassia', 1, play('s1'), DATE, false, true)).tries).toBe(1);
+  await expect(submitSkirmish('cassia', 1, play('s2'), DATE)).rejects.toThrow(/unlock/);
   await submitResult(DATE, 'vibia', await playRandom('v0'), ON);
   const before = (await getAchievements('vibia', DATE)).earned.length;
   const r1 = await submitSkirmish('vibia', 1, play('s1'), DATE);
@@ -305,7 +311,7 @@ test("the Senate's verdict and decree comments: podium, Caesar, vote, and no u/ 
   const c = decreeComment(next, sum);
   expect(c).toContain('Pax Romana');
   expect(c).toMatch(/>!\*\*Pax Romana\*\*/); // sealed: Reddit spoiler tag around the decree
-  expect(c).toContain('none of your roads was cut'); // the current wording (decreeRule), not the text stored in the scenario
+  expect(c).toContain('none of your roads was ever cut'); // the current wording (decreeRule), not the text stored in the scenario
   expect(c).toContain(`champion: ${sum.top[0]!.username}`);
   expect(c).not.toMatch(/u\//);
   expect(verdictComment({ ...sum, players: 0, top: [] }, next)).toContain('No general marched');
@@ -528,4 +534,57 @@ test('Skirmish honours come from the records: Ad Nilum, Explorator, Utraque prov
   expect(skirmishAchievements(ten)).toEqual(expect.arrayContaining(['explorator', 'triumphator']));
   expect(skirmishAchievements(ten.slice(1))).not.toContain('explorator');
   expect(skFacts({ 99999: { best: 1, curve: [], tries: 1, at: 0 } })).toEqual([]); // unknown maps are ignored
+});
+
+test('Delete my data: every trace of the player goes, other players keep theirs, anonymous totals stay', async () => {
+  const d1 = DATE, d2 = addDays(DATE, 1);
+  // the player: two campaigns (one late), practice, a vote, rivals both ways, a challenge, a skirmish, honours
+  await submitResult(d1, 'varus', await playRandom('v1', d1), ON);
+  await submitResult(d2, 'varus', await playRandom('v2', d2), { today: addDays(d2, 2), policy: 'flagged' }); // late
+  await submitPractice(d1, 'varus', await playRandom('vp', d1), d1);
+  await castVote(d1, 'varus', 'populares', d1);
+  const tallyBefore = await getVotes(d1);
+  await followRival('varus', 'arminius');
+  await followRival('germanicus', 'varus');
+  await submitResult(d1, 'arminius', await playRandom('a1', d1), ON);
+  await submitResult(d1, 'germanicus', await playRandom('g1', d1), ON);
+  await recordChallenges(d2, 'varus', ['arminius']);
+  await recordChallenges(d2, 'germanicus', ['varus']);
+  const sk = skirmish(1)!;
+  const skLog = (() => { const rng = new Rng('sk'); let st = initialState(sk.scenario); const log: Action[] = []; while (!isOver(sk.scenario, st)) { const x = rng.pick(legalActions(sk.scenario, st)); log.push(x); st = apply(sk.scenario, st, x); } return log; })();
+  await submitSkirmish('varus', 1, skLog, d1);
+  await recordActivity(d1, 'varus', 'open', 'daily');
+  const held = (await getAchievements('varus', d1)).earned.map((e) => e.id);
+  expect(held.length).toBeGreaterThan(0);
+  const holdersBefore = Number(await redis.hGet('stats:ach', held[0]!));
+
+  const { days } = await deletePlayer('varus', addDays(d2, 2));
+  await forgetActivity('varus', addDays(d2, 2));
+  expect(days).toBe(2);
+
+  // nothing keyed by the player is left, on any day
+  for (const d of [d1, d2]) {
+    expect(await redis.get(`day:${d}:res:varus`)).toBeUndefined();
+    expect(await redis.get(`day:${d}:practice:varus`)).toBeUndefined();
+    expect(await redis.get(`day:${d}:voted:varus`)).toBeUndefined();
+    expect(await redis.zScore(`day:${d}:lb`, 'varus')).toBeUndefined();
+    expect(await redis.hGet(`day:${d}:late`, 'varus')).toBeUndefined();
+  }
+  for (const k of ['', ':ach', ':sk', ':unseen', ':followers', ':rivalwins', ':challenges', ':rivals']) expect(await redis.exists(`user:varus${k}`)).toBe(0);
+  expect(await redis.exists(`day:${d2}:challenged:varus`)).toBe(0);
+  expect(await redis.hGet(`day:${d2}:challenged:arminius`, 'varus')).toBeUndefined();
+  expect(await redis.zScore(`act:${d1}:open`, 'varus')).toBeUndefined();
+  expect(await redis.zScore('players', 'varus')).toBeUndefined();
+  // their name is gone from other players' social data, which is otherwise intact
+  expect(await getFollowers('arminius')).toEqual([]);
+  expect(await rivalsFor(d1, 'germanicus')).toEqual([]);
+  expect(Object.keys(await redis.hGetAll('user:germanicus:rivalwins')).filter((k) => k.includes('varus'))).toEqual([]);
+  expect(await redis.zScore(`day:${d1}:lb`, 'arminius')).toBeDefined();
+  expect(await redis.zScore(`day:${d1}:lb`, 'germanicus')).toBeDefined();
+  // anonymous totals stay; holder counts drop by one
+  expect(await getVotes(d1)).toEqual(tallyBefore);
+  expect(Number(await redis.hGet('stats:ach', held[0]!))).toBe(holdersBefore - 1);
+  // and the player starts afresh
+  const v = await getAchievements('varus', d1);
+  expect(v.earned).toEqual([]);
 });

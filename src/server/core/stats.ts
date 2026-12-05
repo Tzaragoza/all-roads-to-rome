@@ -33,6 +33,15 @@ export async function recordActivity(day: string, user: string | undefined, kind
   } catch { /* best effort */ }
 }
 
+/** "Delete my data": remove a player from the moderators' activity records (the anonymous counts stay). */
+export async function forgetActivity(user: string, today: string) {
+  for (let d = ACTIVITY_SINCE; d <= addDays(today, 1); d = addDays(d, 1)) {
+    for (const k of ACT_KINDS) await redis.zRem(AK.users(d, k), [user]);
+  }
+  for (const k of ACT_KINDS) await redis.zRem(AK.users(DEMO_KEY, k), [user]);
+  await redis.zRem(AK.players, [user]);
+}
+
 const MAX_PLAYERS = 1500; // per request; Devvit requests are time-limited
 
 const pair = (h: Record<string, string>, kind: ActKind): Pair => {

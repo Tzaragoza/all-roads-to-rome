@@ -141,7 +141,10 @@ export function makeDecree(seed: string, faction: Faction, maxHop: number, kind?
   const spec = kind ? decreesOf(faction).find((d) => d.kind === kind)! : rng.pick(pool);
   const param = spec.vars.param === 'maxHop' ? maxHop : spec.vars.param === 'maxHop-1' ? Math.max(3, maxHop - 1) : spec.vars.param;
   return {
-    kind: spec.kind, faction, title: spec.title, text: spec.text(param), param, bonus: spec.vars.bonus,
+    // field order matters: fingerprints hash this object's JSON
+    kind: spec.kind, faction, title: spec.title,
+    text: (spec.textFrom && (asOf === undefined || asOf >= spec.textFrom.since) ? spec.textFrom.text : spec.text)(param),
+    param, bonus: spec.vars.bonus,
     ...(spec.vars.rules ? { rules: spec.vars.rules } : {}),
   };
 }

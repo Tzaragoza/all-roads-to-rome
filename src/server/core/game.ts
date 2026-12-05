@@ -2,7 +2,7 @@
 import { reddit, redis } from '@devvit/web/server';
 import { apply, decreeRule, eventsAsOf, heldAt, initialState, isOver, replay, score, scoreCurve, suppliedTowns } from '../../shared/engine';
 import type { Action, Decree, Faction } from '../../shared/engine';
-import { addDays, ballotFor, dailyScenario, defaultFaction, DEMO_DATE, DEMO_FACTION, DEMO_KEY, prettyDate } from '../../shared/daily';
+import { addDays, ballotFor, dailyScenario, defaultFaction, DEMO_DATE, DEMO_FACTION, DEMO_KEY, prettyDate, SEASON_START } from '../../shared/daily';
 import {
   ACHIEVEMENTS, CLIENTELA_FOLLOWERS, counterAchievements, fastiFor, INIMICUS_DAYS, princepsWinners, runAchievements, skirmishAchievements,
   whyCounter, whyFasti, whyRun, whySkirmish,
@@ -29,6 +29,7 @@ const K = {
   rivalWins: (u: string) => `user:${u}:rivalwins`, // hash: rival → days u outscored them (fields `d:<date>:<rival>` mark a day already counted)
   challenged: (d: string, u: string) => `day:${d}:challenged:${u}`, // hash: who challenged u in their share comment of day d → '1'
   settled: (d: string) => `day:${d}:settled`, // set once the day's Princeps were awarded
+  challenges: (u: string) => `user:${u}:challenges`, // hash: `${date}|${rival}` → '1': whom u challenged (so "Delete my data" can find them)
 };
 
 // ---------------------------------------------------------------- skirmish (unranked pool maps)
@@ -55,8 +56,9 @@ async function awardSkirmish(user: string, today: string, records?: Record<numbe
 }
 
 /** Record a finished skirmish (replay-validated): tries + personal best on that map, then the skirmish honours. */
-export async function submitSkirmish(user: string, id: number, actions: Action[], today: string, demo = false): Promise<SkRecord & { fresh: AchId[] }> {
-  if (!(await skirmishUnlocked(user, today, demo))) throw new GameError("Finish today's campaign to unlock Skirmish");
+/** `challenged`: the map came from a friend's challenge link, which may be played before today's campaign (the lock is a nudge, not a rule worth defending). */
+export async function submitSkirmish(user: string, id: number, actions: Action[], today: string, demo = false, challenged = false): Promise<SkRecord & { fresh: AchId[] }> {
+  if (!challenged && !(await skirmishUnlocked(user, today, demo))) throw new GameError("Finish today's campaign to unlock Skirmish");
   const sk = skirmish(id);
   if (!sk) throw new GameError('Unknown skirmish map');
   let final;
@@ -487,6 +489,48 @@ export async function resetPlayer(date: string, user: string) {
   await redis.del(K.result(date, user), K.voted(date, user), K.user(user), K.practice(date, user), K.ach(user), K.sk(user), K.unseen(user), K.rivalWins(user));
 }
 
+// ---------------------------------------------------------------- "Delete my data" (players' right to erasure)
+
+/**
+ * Erase everything the game keeps about `user` (their own request; the privacy policy promises it):
+ * their results, leaderboard places, practice runs, vote records, streak and profile, honours, skirmish scores,
+ * rivals and followers (and their name in other players' rival lists and rival wins), challenges, unseen toasts,
+ * cached avatar and moderator activity entries. Anonymous totals stay: vote tallies, honour holder counts, event
+ * counts (they hold no name). Bug reports are deleted by `deleteBugsBy`, the Reddit flair by the caller.
+ * Every day of the season is swept, not only the ones the profile lists, so nothing is left behind.
+ */
+export async function deletePlayer(user: string, today: string): Promise<{ days: number }> {
+  const days = new Set<string>([DEMO_KEY]);
+  for (let d = SEASON_START; d <= addDays(today, 1); d = addDays(d, 1)) days.add(d);
+  for (const f of Object.keys(await redis.hGetAll(K.user(user)))) { const m = /:(\d{4}-\d{2}-\d{2})$/.exec(f); if (m) days.add(m[1]!); }
+  const rivals = await getRivalNames(user), followers = await getFollowers(user);
+  let played = 0;
+  for (const d of days) {
+    if (await redis.get(K.result(d, user))) played++;
+    await redis.zRem(K.lb(d), [user]);
+    await redis.hDel(K.late(d), [user]);
+    await redis.del(K.result(d, user), K.voted(d, user), K.practice(d, user), K.challenged(d, user));
+    for (const r of rivals) await redis.hDel(K.challenged(d, r), [user]); // challenges they made (before the index existed)
+  }
+  for (const k of Object.keys(await redis.hGetAll(K.challenges(user)))) {
+    const [d, r] = k.split('|');
+    if (d && r) await redis.hDel(K.challenged(d, r), [user]);
+  }
+  // their name in other players' social data: the rivals they follow, and the generals who follow them
+  for (const r of rivals) await redis.hDel(K.followers(r), [user]);
+  for (const f of followers) {
+    await redis.hDel(rivalsKey(f), [user]);
+    const wins = Object.keys(await redis.hGetAll(K.rivalWins(f))).filter((k) => k === user || k.endsWith(`:${user}`));
+    if (wins.length) await redis.hDel(K.rivalWins(f), wins);
+  }
+  for (const id of Object.keys(await redis.hGetAll(K.ach(user)))) await redis.hIncrBy(K.achCount, id, -1);
+  await redis.del(
+    K.user(user), K.ach(user), K.sk(user), K.unseen(user), K.followers(user), K.rivalWins(user), K.challenges(user), rivalsKey(user),
+    `avatar:${user.toLowerCase()}`,
+  );
+  return { days: played };
+}
+
 /** Wipe a whole day: every player's result and vote, the leaderboard, the tally and the decree faction. */
 export async function resetDay(date: string) {
   const players = (await redis.zRange(K.lb(date), 0, -1, { by: 'rank' })).map((r) => r.member);
@@ -579,7 +623,10 @@ async function answerChallenges(date: string, user: string) {
 }
 /** Remember the rivals a player challenged in their share comment of day `date`. */
 export async function recordChallenges(date: string, user: string, mentions: string[]) {
-  for (const m of mentions) await redis.hSet(K.challenged(date, m), { [user]: '1' });
+  for (const m of mentions) {
+    await redis.hSet(K.challenged(date, m), { [user]: '1' });
+    await redis.hSet(K.challenges(user), { [`${date}|${m}`]: '1' });
+  }
 }
 
 /**
