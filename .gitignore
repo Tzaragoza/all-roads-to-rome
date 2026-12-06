@@ -17,6 +17,8 @@ coverage
 docs/*
 !docs/fonts/
 !docs/rulebook.stamp.json
+# the privacy policy and terms: legal.test.ts checks them against the code, so CI needs them
+!docs/legal/
 
 # scratch output of offline tools
 tmp
