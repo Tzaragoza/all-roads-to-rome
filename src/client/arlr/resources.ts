@@ -3,6 +3,7 @@
 // Done once, on the DOM, so no template can forget it: a MutationObserver decorates whatever the game renders.
 // Skips the board (SVG), form fields, and mentions that already sit next to their symbol ("★★★ glory", "(coin) 8 denarii").
 import { coinEl } from './coin';
+import { ICON_RE, iconEl } from './icons';
 
 const WORD = /\b(glory|denarii|denarius)\b/gi;
 const SYM = { glory: '★', coin: '¤' } as const; // '¤' only marks a coin in textBefore()
@@ -63,6 +64,14 @@ export function decorateResources(node: Node) {
   const walk2 = document.createTreeWalker(node, NodeFilter.SHOW_TEXT), emo: Text[] = [];
   for (let n = walk2.nextNode(); n; n = walk2.nextNode()) if ((n as Text).data.includes('🪙') && !skipped(n)) emo.push(n as Text);
   for (const t of emo) { const parts = t.data.split('🪙'), f = document.createDocumentFragment(); parts.forEach((x, k) => { if (k) f.append(coinEl()); f.append(x); }); t.replaceWith(f); }
+  // interface emoji (flame, scroll, swords…): the game's own drawings (icons.ts), the same on every system
+  const walk3 = document.createTreeWalker(node, NodeFilter.SHOW_TEXT), ico: Text[] = [];
+  for (let n = walk3.nextNode(); n; n = walk3.nextNode()) { ICON_RE.lastIndex = 0; if (ICON_RE.test((n as Text).data) && !skipped(n)) ico.push(n as Text); }
+  for (const t of ico) {
+    const f = document.createDocumentFragment(); let last = 0; ICON_RE.lastIndex = 0;
+    for (let m = ICON_RE.exec(t.data); m; m = ICON_RE.exec(t.data)) { f.append(t.data.slice(last, m.index), iconEl(m[1]!)); last = m.index + m[0].length; }
+    f.append(t.data.slice(last)); t.replaceWith(f);
+  }
   for (const t of todo) decorateText(t);
 }
 
@@ -73,7 +82,7 @@ export function watchResources(root: HTMLElement): () => void {
   const mo = new MutationObserver((list) => {
     for (const r of list) {
       if (r.type === 'characterData') { decorateResources(r.target); continue; }
-      r.addedNodes.forEach((n) => { if (!(n instanceof Element && (n.classList.contains('rico') || n.classList.contains('dcoin')))) decorateResources(n); });
+      r.addedNodes.forEach((n) => { if (!(n instanceof Element && (n.classList.contains('rico') || n.classList.contains('dcoin') || n.classList.contains('ic')))) decorateResources(n); });
     }
   });
   mo.observe(root, { childList: true, subtree: true, characterData: true });

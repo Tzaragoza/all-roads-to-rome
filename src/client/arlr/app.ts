@@ -942,7 +942,7 @@ function renderSkirmish() {
     ${chartSection(s)}
     <section class="rcard">
       <table class="brk"><tr><td>Glory from your towns</td><td>${b.glory}</td></tr>
-      <tr><td>Decree: ${sc.decree.title}</td><td>${b.decree ? '+' + b.decree : 'missed'}</td></tr>
+      <tr><td>Decree: ${sc.decree.title}</td><td>${b.decree ? '+' + b.decree : decreeStatus(sc, s).met ? 'no bonus' : 'missed'}</td></tr>
       <tr><td>Legions lost</td><td>${b.penalty ? '−' + b.penalty : '0'}</td></tr>
       <tr class="tot"><td>Score</td><td>${b.total}</td></tr></table>
       <div class="muted small">Skirmishes are unranked; they earn the Skirmish honours. ${done ? `You have fought ${done} of ${SKIRMISHES.length} maps.` : ''}</div>
@@ -1584,27 +1584,27 @@ function forecast(): string {
     if (e.from !== undefined) {
       const g = evSpec(sc.events[e.from]!.kind);
       const n = wouldCut(e);
-      return chip(evEmoji(e.kind) ?? '⚖️', `${g?.title ?? 'Gambit'} (accepted), ${tribe.name}, ${when}: ${e.note}.${isThreat(e) ? (n ? ` As things stand: ${n} road${n > 1 ? 's' : ''} cut.` : ' Your roads are safe.') : ''}`, isThreat(e) ? 'threat' : 'gambit', e.tribe, isThreat(e) ? (n ? `<b class="bad">${n}</b>` : '<b class="ok">✓</b>') : '');
+      return chip(evIcon(e), `${g?.title ?? 'Gambit'} (accepted), ${tribe.name}, ${when}: ${e.note}.${isThreat(e) ? (n ? ` As things stand: ${n} road${n > 1 ? 's' : ''} cut.` : ' Your roads are safe.') : ''}`, isThreat(e) ? 'threat' : 'gambit', e.tribe, isThreat(e) ? (n ? `<b class="bad">${n}</b>` : '<b class="ok">✓</b>') : '');
     }
     const spec = evSpec(e.kind), tone = e.effect.type === 'gambit' ? 'gambit' : spec?.tone ?? 'threat';
     const text = spec ? plain(spec.text({ who: tribe.name, town: e.town !== undefined ? sc.towns[e.town]!.name : '', when })) : e.kind;
     if (e.effect.type === 'gambit') {
       const i = sc.events.indexOf(e), st = (s.accepted ?? []).includes(i) ? ' (accepted)' : declined.has(i) ? ' (declined)' : offers.includes(i) ? ' Accept or decline it below.' : '';
-      return chip(evEmoji(e.kind) ?? '⚖️', `${spec?.title ?? 'Gambit'}: ${text}${st}`, 'gambit', e.tribe, '', (s.accepted ?? []).includes(i) ? ' taken' : '');
+      return chip(evIcon(e), `${spec?.title ?? 'Gambit'}: ${text}${st}`, 'gambit', e.tribe, '', (s.accepted ?? []).includes(i) ? ' taken' : '');
     }
     const n = wouldCut(e);
     const risk = isThreat(e) ? (n ? ` As things stand: ${n} road${n > 1 ? 's' : ''} cut.` : ' Your roads are safe.') : '';
     const named = spec && text.toLowerCase().startsWith(spec.title.toLowerCase()) ? text : `${spec?.title ?? e.kind}: ${text}`;
-    return chip(evEmoji(e.kind) ?? '•', `${named}${risk}`, tone, e.kind === 'idus' ? null : e.tribe, isThreat(e) ? (n ? `<b class="bad">${n}</b>` : '<b class="ok">✓</b>') : '');
+    return chip(evIcon(e), `${named}${risk}`, tone, e.kind === 'idus' ? null : e.tribe, isThreat(e) ? (n ? `<b class="bad">${n}</b>` : '<b class="ok">✓</b>') : '');
   };
   const inForce = [
     ...(s.tolls ?? []).filter((x) => s.turn <= x.until).map((x) => {
       const which = x.terrain ? `${(x.terrain as string[]).join(' and ')} roads` : 'roads';
       return x.surcharge < 0
-        ? chip('🫒', `In force: ${which} touching ${sc.tribes[x.tribe]!.name} towns cost ${x.surcharge} (${left(x.until)}).`, 'boon now', x.tribe)
-        : chip(x.terrain ? '❄️' : '🌧️', `In force: ${which} touching ${sc.tribes[x.tribe]!.name} towns cost +${x.surcharge} (${left(x.until)}).`, 'hardship now', x.tribe);
+        ? chip(evArt('alliance'), `In force: ${which} touching ${sc.tribes[x.tribe]!.name} towns cost ${x.surcharge} (${left(x.until)}).`, 'boon now', x.tribe)
+        : chip(evArt(x.terrain ? 'snows' : 'toll'), `In force: ${which} touching ${sc.tribes[x.tribe]!.name} towns cost +${x.surcharge} (${left(x.until)}).`, 'hardship now', x.tribe);
     }),
-    ...(s.levies ?? []).filter((x) => s.turn <= x.until).map((x) => chip('🏺', `In force: legions and garrisons cost +${x.surcharge} (${left(x.until)}).`, 'hardship now', null)),
+    ...(s.levies ?? []).filter((x) => s.turn <= x.until).map((x) => chip(evArt('levy'), `In force: legions and garrisons cost +${x.surcharge} (${left(x.until)}).`, 'hardship now', null)),
   ];
   // played turns and unforeseen turns collapse into one small cell each ("1–2", "5–10")
   const span = (a: number, b: number) => (a === b ? `${a}` : `${a}–${b}`);
@@ -1960,7 +1960,7 @@ function renderResults() {
       <div class="vs">${p !== null ? (beat ? `Caesar scored ${p}: you beat him by ${b.total - p}` : `${p - b.total} short of Caesar's ${p} <span class="pct">(${pct}%)</span>`) : "Caesar didn't march this day"}</div>
       <div class="rank">${rank}${streak}</div>${practiceLine}${demoLine()}
       <table class="brk hbrk"><tr><td>Glory from your towns</td><td>${b.glory}</td></tr>
-      <tr><td>Decree: ${sc.decree.title}</td><td>${b.decree ? '+' + b.decree : 'missed'}</td></tr>
+      <tr><td>Decree: ${sc.decree.title}</td><td>${b.decree ? '+' + b.decree : decreeStatus(sc, s).met ? 'no bonus' : 'missed'}</td></tr>
       <tr><td>Legions lost</td><td>${b.penalty ? '−' + b.penalty : '0'}</td></tr></table>
       ${stored ? '<div class="stalenote">This day\'s campaign was changed by a game update after you played it. Your score stands as it was recorded, but your moves can no longer be shown on the map, and Caesar\'s score may have changed.</div>' : ''}
     </section>
@@ -2340,8 +2340,8 @@ function screenSheet(): string {
   ${item('<span class="badge-demo">⚓</span>', 'Beside a name', 'an anchor for a port, a watchtower for a frontier town.')}
   <h4>The panel</h4>
   ${item('<span class="status-demo"><b>Turn 3:</b> +14 glory · +4 denarii</span>', 'Status line', 'what the last turn did (roads cut, towns cut off), or what to do next while a legion is marching.')}
-  ${item(`<span class="strip-demo"><span class="cell past">1–2</span><span class="cell cur"><span class="tn">Turn 3</span>${chipX('🔥', g, '<b class="bad">2</b>')}</span><span class="cell fog">5–10</span></span>`, 'Forecast strip', 'this turn and the next, one icon per event, ringed in its tribe\'s colour. A red number: roads it would cut now; a green ✓: you are safe. A dashed ring: an effect already in force. Tap an icon for its text and to light up the tribe\'s lands.')}
-  ${item('<span class="offer-demo">⚖️ <b>Publicani</b> <span class="gacc">Accept</span> <span class="gdec">Decline</span></span>', 'Gambit offer', 'a deal with a catch, shown only while it is open. Tap its name for the terms.')}
+  ${item(`<span class="strip-demo"><span class="cell past">1–2</span><span class="cell cur"><span class="tn">Turn 3</span>${chipX(evArt('revolt'), g, '<b class="bad">2</b>')}</span><span class="cell fog">5–10</span></span>`, 'Forecast strip', 'this turn and the next, one icon per event, ringed in its tribe\'s colour. A red number: roads it would cut now; a green ✓: you are safe. A dashed ring: an effect already in force. Tap an icon for its text and to light up the tribe\'s lands.')}
+  ${item(`<span class="offer-demo">${evArt('gambit')} <b>Publicani</b> <span class="gacc">Accept</span> <span class="gdec">Decline</span></span>`, 'Gambit offer', 'a deal with a catch, shown only while it is open. Tap its name for the terms.')}
   <h4>The bottom bar</h4>
   ${item(`<span class="mstat">${COIN} <b>9</b><small>+2</small></span>`, 'Treasury', 'denarii now, and what the end of the turn brings in.')}
   ${item('<span class="mstat">★ <b>14</b><small>+6</small></span>', 'Glory', 'your glory so far, and what this turn will add.')}
@@ -2515,7 +2515,7 @@ function gambitLine(e: GameEvent, when: string, offers: number[]): string {
   const i = sc.events.indexOf(e), spec = evSpec(e.kind), tribe = sc.tribes[e.tribe]!;
   if ((s.accepted ?? []).includes(i) || declined.has(i) || !offers.includes(i) || isOver(sc, s) || tut) return '';
   const text = spec ? spec.text({ who: tribe.name, town: e.town !== undefined ? sc.towns[e.town]!.name : '', when }).replace(/<[^>]+>/g, '') : e.kind;
-  return `<div class="offer"><button type="button" class="otitle" data-tip="${attr(`${spec?.title ?? 'Gambit'}: ${text}`)}">${evEmoji(e.kind) ?? '⚖️'} <b>${spec?.title ?? e.kind}</b> ${tribeTag(tribe.id)} <span class="oi">ⓘ</span></button><button class="gacc" data-accept="${i}">Accept</button><button class="gdec" data-decline="${i}">Decline</button></div>`;
+  return `<div class="offer"><button type="button" class="otitle" data-tip="${attr(`${spec?.title ?? 'Gambit'}: ${text}`)}">${evIcon(e)} <b>${spec?.title ?? e.kind}</b> ${tribeTag(tribe.id)} <span class="oi">ⓘ</span></button><button class="gacc" data-accept="${i}">Accept</button><button class="gdec" data-decline="${i}">Decline</button></div>`;
 }
 
 /** The compact layout's one-line bar above the buttons: treasury, glory, legions, decree, sound, help. */
@@ -2593,15 +2593,9 @@ const ICON_TONE: Record<string, 't' | 'h' | 'b' | 'g'> = {
   revolt: 't', raid: 't', bandits: 't', druids: 't', pirates: 't', germani: 't', idus: 't', toll: 'h', famine: 'h', snows: 'h', levy: 'h',
   harvest: 'b', tribute: 'b', boom: 'b', caravan: 'b', alliance: 'b', veterans: 'b',
 };
-/** Forecast emoji per event kind (falls back to the tone's). */
-const EV_EMOJI: Record<string, string> = {
-  revolt: '🔥', raid: '⚔️', bandits: '🗡️', druids: '🌙', pirates: '🏴', germani: '🪓', idus: '🗡️', rains: '🌧️', famine: '🥣', snows: '❄️', levy: '🏺',
-  publicani: '⚖️', oppidum: '🏰', frumentatio: '🍞', argentarii: '🏦', muster: '⚑',
-  harvest: '🌾', tribute: COIN, silver: '⛰️', caravan: '💰', alliance: '🫒', veterans: '🛡️',
-};
-/** Aegyptus: the same events drawn the Egyptian way (the word pass renames them, skin.ts). */
-const EV_EMOJI_EGYPT: Record<string, string> = { rains: '🌪️', snows: '💨', druids: '☥', germani: '🛡️', silver: '⛰️', caravan: '🐪', harvest: '🌾', famine: '🥣' };
-const evEmoji = (k: string): string | undefined => (boardTheme() === 'egypt' ? EV_EMOJI_EGYPT[k] : undefined) ?? EV_EMOJI[k];
+/** An event's icon: the art the map draws on its tile (board-art MINI, Aegyptus included), not an emoji. */
+const evArt = (key: string): string => (MINI[key] ? `<svg class="evi" viewBox="-12.5 -12.5 25 25" aria-hidden="true">${MINI[key]!(0, 0)}</svg>` : '');
+const evIcon = (e: { kind: string; effect: unknown }): string => evArt(miniKey(e.kind, e.effect as never)) || evArt('gambit');
 /** Every event in the game, by kind, with how a day's events are drawn. */
 function eventsSheet(): string {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(dateLabel) ? dateLabel : undefined, B = budgetAsOf(day), R = sc.rules, EVENTS = eventsAsOf(day);

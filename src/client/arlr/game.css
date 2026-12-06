@@ -543,7 +543,7 @@ button.link { background:none; border:none; color:inherit; opacity:.75; text-dec
 /* achievements */
 .medal { display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; flex:none; border-radius:50%; font-size:15px; font-weight:bold; font-family:Georgia,serif; color:#2b2116;
   box-shadow: inset 0 0 0 3px rgba(255,255,255,.35), inset 0 -3px 5px rgba(0,0,0,.25), 0 1px 3px rgba(0,0,0,.35); border:2px solid; }
-.medal > span { filter: drop-shadow(0 1px 0 rgba(255,255,255,.4)); }
+/* (engraved glyphs: see the end of the file) */
 .medal.copper { background: radial-gradient(circle at 35% 30%, #f3b98c, #b87333 55%, #7a4519); border-color:#6b3c15; }
 .medal.silver { background: radial-gradient(circle at 35% 30%, #ffffff, #c4c7cc 55%, #868b93); border-color:#6d7178; }
 .medal.gold { background: radial-gradient(circle at 35% 30%, #fff4b0, #e0b12e 55%, #9c7414); border-color:#7f5d0d; }
@@ -818,3 +818,54 @@ button.danger:disabled { opacity:.6; }
 .strip.long::-webkit-scrollbar { display:none; }
 .strip.long .cell.cur, .strip.long .cell.seen { flex:0 0 auto; min-width:76px; max-width:120px; scroll-snap-align:start; }
 .strip.long .cell.past { scroll-snap-align:start; }
+
+/* ---- UI polish (Dec 2026): raised parchment controls, Cinzel for headings and buttons, no nested outlines ---- */
+:root { --gold:#b88a2c; --ink:#2b2116; --card:#fbf6ea; --lift:0 1px 0 rgba(255,255,255,.75) inset, 0 0 0 1px rgba(150,115,60,.22), 0 8px 20px -10px rgba(70,45,10,.38); }
+/* buttons: secondary = raised parchment tablet; primary = red with a gold rim */
+.results button:not(.link):not(.primary):not(.skq):not(.follow):not(.newmedal):not(.votebtn):not(.danger),
+.bar button:not(.primary), .panel button:not(.primary), .rcard button:not(.link):not(.follow):not(.votebtn):not(.newmedal):not(.primary) {
+  border:none; border-radius:12px; background:linear-gradient(180deg,#fdf7e8 0%,#f1e3c2 100%); color:var(--ink);
+  box-shadow:inset 0 0 0 1px rgba(150,115,60,.28), 0 2px 0 #c7a868, 0 4px 8px -3px rgba(70,45,10,.25);
+  transition:transform .06s, box-shadow .06s; }
+.results button:not(.link):not(.primary):not(.skq):not(.follow):not(.newmedal):not(.votebtn):not(.danger):not(.bugbtn) { font-family:'Cinzel',Georgia,serif; font-weight:800; font-size:12.5px; letter-spacing:0; }
+.results button:not(.link):not(.primary):not(.skq):active, .bar button:not(.primary):active { transform:translateY(2px); box-shadow:inset 0 0 0 1px rgba(150,115,60,.3), 0 0 0 #c7a868; }
+button.primary, .ractions button.primary, #end, .results .quick #shareimg, .results .skq {
+  border:none !important; border-radius:12px; background:linear-gradient(180deg,#a8281d 0%,#7e150f 100%) !important; color:#fff8e6 !important;
+  box-shadow:inset 0 0 0 1px rgba(232,186,90,.55), 0 2px 0 #4c0b07, 0 5px 10px -3px rgba(80,10,5,.4); }
+.results button.primary, .results .quick #shareimg, .results .skq { font-family:'Cinzel',Georgia,serif; font-weight:800; font-size:12.5px; letter-spacing:0; }
+button:disabled { box-shadow:inset 0 0 0 1px rgba(150,115,60,.2) !important; }
+/* cards: one soft surface, no outlines inside outlines */
+.results .rcard, .results details.rfold { border:none; border-radius:16px; background:var(--card); box-shadow:var(--lift); padding:14px 16px; margin:14px 0; }
+.results details.rfold { padding:0; }
+.results details.rfold > summary { padding:14px 16px; }
+.results .rcard h3, .results details.rfold > summary { font-family:'Cinzel',Georgia,serif; font-weight:800; font-size:15px; letter-spacing:.03em; color:#5c3d0c; }
+.results details.rfold > summary::after { content:''; width:22px; height:22px; border-radius:50%; background:#efe0bd url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' fill='none' stroke='%236d4a12' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") center/12px no-repeat; }
+.results .rcard > p.muted { font-size:14px; line-height:1.4; }
+.results .rcard h3 .closes, .results .rcard h3 .muted { font-family:Georgia,serif; font-weight:normal; font-size:12.5px; letter-spacing:0; }
+/* vote cards: a faction stripe, not a box */
+.results .dcard { border:none !important; border-radius:12px; background:linear-gradient(90deg,var(--fc,#8b1a1a) 0 4px,#fffaf0 4px); box-shadow:0 0 0 1px rgba(150,115,60,.18); padding:12px 14px 12px 18px; }
+.results .dcard.populares { --fc:#8b1a1a; } .results .dcard.optimates { --fc:#1f5fa8; } .results .dcard.augures { --fc:#6b3fa0; }
+.results .dcard .dtitle { font-family:'Cinzel',Georgia,serif; font-weight:800; }
+.results .votebtn { border:none; border-radius:10px; width:100%; margin-top:8px; padding:10px; font-family:'Cinzel',Georgia,serif; font-weight:800; color:#fff8e6; background:var(--fc,#8b1a1a); box-shadow:0 2px 0 rgba(0,0,0,.28), inset 0 0 0 1px rgba(255,255,255,.18); }
+/* the score breakdown: a ledger, not a centred table */
+.results .hero .hbrk { max-width:320px; border-collapse:collapse; }
+.results .hero .hbrk td { padding:5px 2px; border-bottom:1px dotted rgba(120,90,40,.35); }
+.results .hero .hbrk td:first-child { text-align:left; } .results .hero .hbrk td:last-child { text-align:right; font-variant-numeric:tabular-nums; font-weight:700; }
+.results .hero h2 { font-family:'Cinzel',Georgia,serif; font-weight:800; color:#5c3d0c; letter-spacing:.02em; }
+/* header icons: one round style */
+.results .icons button:not(.skq), .bar .icons button, .title .icons button { width:34px; height:34px; padding:0; border-radius:50% !important; font-family:inherit !important; }
+/* footer: quiet links */
+.results .bugbtn { background:none !important; box-shadow:none !important; font-family:inherit !important; font-weight:normal !important; font-size:13px; color:#6d5a3d !important; padding:4px 8px; }
+.results button.link { text-decoration:none; color:#6d5a3d; }
+.results .sharebtns button { white-space:nowrap; font-size:12px !important; padding-left:6px; padding-right:6px; }
+/* drawn icons in place of emoji (icons.ts; events use the map's own art, board-art MINI) */
+svg.ic { display:inline-block; width:1.2em; height:1.2em; vertical-align:-.24em; flex:none; overflow:visible; }
+svg.evi { display:inline-block; width:20px; height:20px; flex:none; overflow:visible; }
+.offer .otitle svg.evi, .offer-demo svg.evi { width:22px; height:22px; }
+.strip-demo svg.evi { width:16px; height:16px; }
+/* honours: the emoji is struck into the metal, monochrome, so it looks the same on every system */
+.medal > span { line-height:1; }
+.medal.copper > span { filter: grayscale(1) contrast(1.6) brightness(.4) sepia(1) saturate(2.4) hue-rotate(-14deg) drop-shadow(0 1px 0 rgba(255,225,190,.6)) drop-shadow(0 -.5px 0 rgba(60,25,5,.45)); }
+.medal.silver > span { filter: grayscale(1) contrast(1.5) brightness(.48) drop-shadow(0 1px 0 rgba(255,255,255,.75)) drop-shadow(0 -.5px 0 rgba(30,32,38,.45)); }
+.medal.gold > span { filter: grayscale(1) contrast(1.5) brightness(.55) sepia(1) saturate(2.6) hue-rotate(2deg) drop-shadow(0 1px 0 rgba(255,246,200,.75)) drop-shadow(0 -.5px 0 rgba(80,55,5,.45)); }
+.medal.locked > span { filter: grayscale(1) contrast(1.4) brightness(.5); }
