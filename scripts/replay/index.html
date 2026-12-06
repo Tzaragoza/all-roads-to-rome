@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><link rel="icon" href="data:,">
+<title>ARLR replay</title>
+<link rel="stylesheet" href="./replay.css">
+</head>
+<body>
+<header id="bar">
+  <div class="row">
+    <b class="brand">Replay</b>
+    <button id="load" title="Paste a bug report (JSON) or a bare action list">Load report…</button>
+    <span id="who" class="muted">no game loaded</span>
+    <span class="grow"></span>
+    <label>Screen <select id="size"></select></label>
+    <label title="Play the end of each turn with its animation"><input type="checkbox" id="anim" checked> Animate turns</label>
+  </div>
+  <div class="row">
+    <button id="first" title="Start (Home)">⏮</button>
+    <button id="prevT" title="Previous turn (←)">◀ Turn</button>
+    <button id="prevA" title="Previous action (Shift+←)">‹</button>
+    <input type="range" id="scrub" min="0" max="0" value="0">
+    <button id="nextA" title="Next action (Shift+→)">›</button>
+    <button id="nextT" title="Next turn (→)">Turn ▶</button>
+    <button id="last" title="End (End)">⏭</button>
+    <span id="pos" class="pos"></span>
+  </div>
+  <div class="row small">
+    <span id="state"></span>
+    <span class="grow"></span>
+    <span id="branch" class="branch" hidden>Your moves since this point: <b id="branchN"></b> · <button id="unbranch">Back to their game</button></span>
+  </div>
+</header>
+<main><div id="stage"><iframe id="frame" src="./frame.html" title="game"></iframe></div></main>
+
+<dialog id="dlg">
+  <form method="dialog">
+    <p>Paste a bug report from the Senate archives (the whole JSON), or a bare action list with a date.</p>
+    <textarea id="paste" rows="14" spellcheck="false" placeholder='{ "id": "…", "ctx": { "day": "2026-12-05", "actions": [ … ] } }'></textarea>
+    <div class="row"><label>Day <input id="day" placeholder="from the report"></label>
+      <label>Faction <select id="fac"><option value="">detect</option><option>populares</option><option>optimates</option><option>augures</option></select></label>
+      <span class="grow"></span><button value="cancel">Cancel</button><button id="ok" value="ok" class="primary">Load</button></div>
+    <p id="err" class="err"></p>
+  </form>
+</dialog>
+<script type="module" src="./replay.ts"></script>
+</body>
+</html>

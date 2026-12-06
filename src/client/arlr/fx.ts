@@ -167,9 +167,12 @@ export function fxEndTurn(root: HTMLElement, e: EndTurnFx): number {
   // 3. reward: castra first, then by distance; the whole ripple stays under ~0.6 s
   const ctr = (k: 'glory' | 'denarii') => root.querySelector<HTMLElement>(`[data-ctr="${k}"]`);
   const shown = { glory: e.counters.glory[0], denarii: e.counters.denarii[0] };
+  // once the exact totals are set, a town's tick still in flight must not add to them (it did: 202 shown as 206)
+  let settled = false;
   const set = (k: 'glory' | 'denarii', v: number) => { shown[k] = v; const el = ctr(k); if (el) el.textContent = String(v); };
+  const add = (k: 'glory' | 'denarii', n: number) => { if (!settled) set(k, shown[k] + n); };
   set('glory', e.counters.glory[0]); set('denarii', e.counters.denarii[0]);
-  finishers.push(() => { set('glory', e.counters.glory[1]); set('denarii', e.counters.denarii[1]); });
+  finishers.push(() => { settled = true; set('glory', e.counters.glory[1]); set('denarii', e.counters.denarii[1]); });
   const pays = e.pays.filter((p) => p.glory || p.denarii).sort((a, b) => a.hop - b.hop);
   const rising: Array<{ x: number; y: number }> = [];
   const gap = Math.min(130, 600 / Math.max(1, pays.length));
@@ -184,12 +187,14 @@ export function fxEndTurn(root: HTMLElement, e: EndTurnFx): number {
     while (rising.some((q) => Math.abs(q.x - x) < 70 * u && Math.abs(q.y - y) < 22 * u)) y -= 24 * u;
     rising.push({ x, y });
     const both = p.glory && p.denarii;
-    if (p.glory) { floater(L, x - (both ? 30 * u : 0), y, `+${p.glory}★`, 'g', t, u); later(t + 170, () => { set('glory', shown.glory + p.glory); bump(ctr('glory')); e.tick?.(i); }); }
-    if (p.denarii) { floater(L, x + (both ? 38 * u : 0), y, p.denarii > 0 ? `+${p.denarii}` : `−${-p.denarii}`, p.denarii > 0 ? 'c' : 'r', t + 60, u, true); later(t + 230, () => { set('denarii', shown.denarii + p.denarii); bump(ctr('denarii')); }); }
+    if (p.glory) { floater(L, x - (both ? 30 * u : 0), y, `+${p.glory}★`, 'g', t, u); later(t + 170, () => { if (settled) return; add('glory', p.glory); bump(ctr('glory')); e.tick?.(i); }); }
+    if (p.denarii) { floater(L, x + (both ? 38 * u : 0), y, p.denarii > 0 ? `+${p.denarii}` : `−${-p.denarii}`, p.denarii > 0 ? 'c' : 'r', t + 60, u, true); later(t + 230, () => { if (settled) return; add('denarii', p.denarii); bump(ctr('denarii')); }); }
   });
-  const tEnd = t0 + pays.length * gap + 100;
+  // after the last town's denarii tick (t + 230), however tight the gap: the counters land on the totals, never past them
+  const tEnd = t0 + Math.max(pays.length * gap + 100, (pays.length - 1) * gap + 260);
   later(tEnd, () => {
     if (e.extraGlory) { bump(root.querySelector<HTMLElement>('#decree')); e.tick?.(pays.length); }
+    settled = true;
     set('glory', e.counters.glory[1]); set('denarii', e.counters.denarii[1]); // exact totals, whatever the floaters said
   });
   later(tEnd + 1200, () => { finishers = []; });
